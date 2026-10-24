@@ -4,3 +4,23 @@ __pycache__/
 
 # W&B local run cache (runs are logged to the cloud)
 wandb/
+
+# The dataset stays off GitHub: every corpus, split, fix manifest and review
+# verdict, the vendored third-party corpora, and the all-data workbook.
+data/
+exports/*.xlsx
+exports/cache/
+/authored.json
+/quota_audit.json
+/test.json
+/test.fixed.json
+
+# Run outputs: predictions, transcripts, logs, rollouts, adapters (~40 GB).
+runs/
+
+# Local notes and personal working files: every markdown file except the
+# root README.md stays off GitHub.
+*.md
+!/README.md
+.claude/
+myScripts/
