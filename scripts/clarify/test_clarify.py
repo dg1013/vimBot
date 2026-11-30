@@ -552,3 +552,12 @@ def test_diag_cases_take_every_ambiguous_and_unstated_row_and_a_seeded_control()
     assert missing == 1
     again, _ = M.build(train, notes, n_control=3, seed=1)
     assert [r["id"] for r in again] == [r["id"] for r in rows]
+
+
+def test_the_cursor_column_counts_bytes_as_vim_does():
+    case = {"buffer_before": "éab\nxy\n", "cursor": [1, 1]}
+    on = lambda col: P.cursor_char(dict(case, cursor=[1, col]))          # noqa: E731
+    assert on(1) == on(2) == 'on "é"'         # é is two bytes; both point into it
+    assert on(3) == 'on "a"' and on(4) == 'on "b"'
+    assert on(5) == "past the end of the line"
+    assert P.cursor_char(dict(case, cursor=[9, 1])) == "outside the buffer"

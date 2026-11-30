@@ -509,9 +509,10 @@ def read_back(path: str, cap: int) -> Optional[str]:
     except OSError:
         os.close(fd)
         return None
-    # Text mode with the default newline handling, as the executor has always
-    # read buffers: it keeps CRLF rows comparing the way they always have.
-    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+    # newline="" keeps every carriage return. The default universal-newline
+    # read turned CRLF into LF, so on a row whose edit is removing the CRs a
+    # command that changed nothing came back already "fixed" and matched.
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as fh:
         return fh.read()
 
 

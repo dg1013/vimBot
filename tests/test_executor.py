@@ -432,3 +432,38 @@ def test_file_input_inherits_the_nul_verdict(tmp_path):
     r = run_vim_on_file(p, "s/foo/\x00/")
     assert r["was_valid"] is False and "NUL" in r["stderr"]
     assert p.read_text() == "foo\n"
+
+
+# --------------------------------------------------------- what comes back
+# The result is read back byte for byte: a carriage return the buffer holds
+# is part of the answer, and keys-mode text is the characters that were typed.
+
+CRLF = "one\r\ntwo\r\nthree\n"            # mixed endings: vim keeps the CRs as text
+
+
+def test_carriage_returns_come_back_as_they_were():
+    r = run_vim(CRLF, "%s/zzz/y/ge", mode="ex")
+    assert r["was_valid"] is True and r["buffer_after"] == CRLF
+
+
+def test_removing_the_carriage_returns_is_what_removes_them():
+    r = run_vim(CRLF, "%s/\\r//g", mode="ex")
+    assert r["buffer_after"] == "one\ntwo\nthree\n"
+
+
+def test_file_input_keeps_its_carriage_returns(tmp_path):
+    p = tmp_path / "in.txt"
+    p.write_bytes(CRLF.encode("utf-8"))
+    r = run_vim_on_file(p, "%s/zzz/y/ge")
+    assert r["buffer_after"] == CRLF
+
+
+@pytest.mark.parametrize("keys, after", [
+    ("i漢<Esc>", "漢ab"),                  # outside latin-1
+    ("i🙂<Esc>", "🙂ab"),                  # outside the BMP
+    ("iéx<Esc>", "éxab"),                  # inside latin-1, still not one byte in UTF-8
+    ("i漢<CR>é<Esc>", "漢\néab"),          # text and key notation mixed
+])
+def test_keys_mode_types_the_characters_it_was_given(keys, after):
+    r = run_vim("ab\n", keys, mode="keys")
+    assert r["buffer_after"].rstrip("\n") == after

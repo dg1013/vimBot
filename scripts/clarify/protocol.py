@@ -210,12 +210,20 @@ def visible_diff(before: str, after: str) -> str:
 
 
 def cursor_char(case: dict) -> str:
-    """The character under the cursor, as the simulator is told it."""
+    """The character under the cursor, as the simulator is told it.
+
+    The column counts bytes, as vim's cursor() does (the executor passes it
+    straight through), so it is converted to a character before indexing:
+    on "éab", column 3 is the "a"."""
     line, col = case.get("cursor", (1, 1))
     lines = case["buffer_before"].split("\n")
-    if 1 <= line <= len(lines) and 1 <= col <= len(lines[line - 1]):
-        return "on %s" % _q(lines[line - 1][col - 1])
-    return "past the end of the line" if 1 <= line <= len(lines) else "outside the buffer"
+    if not 1 <= line <= len(lines):
+        return "outside the buffer"
+    text = lines[line - 1]
+    raw = text.encode("utf-8")
+    if 1 <= col <= len(raw):
+        return "on %s" % _q(text[len(raw[:col - 1].decode("utf-8", "ignore"))])
+    return "past the end of the line"
 
 
 def sim_user_turn(case: dict, question: str) -> str:
