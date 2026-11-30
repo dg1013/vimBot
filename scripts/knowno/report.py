@@ -214,8 +214,10 @@ def build(run):
         for name, level in zip(FIXED, L.LEVELS):
             hits = sum(systems[(score, name)][i]["covered"] for i in test)
             ci = L.wilson(hits, len(test))
+            # consistent: the pre-registered reading, the interval reaches the target. It does not show
+            # coverage at the target or above; that needs the interval's lower end there (reaches).
             srep["guarantee"][name] = {"target": round(100 * level, 1), "coverage": L.pct(hits, len(test)), "ci95": ci,
-                                       "holds": ci[1] >= 100 * level,
+                                       "consistent": ci[1] >= 100 * level, "reaches": ci[0] >= 100 * level,
                                        "resplit": L.resplit_coverage(ids["all"], k8, probs, round(1.0 - level, 2), len(cal))}
         for level in CURVE:
             _, rows = L.run_system(cal, test, k8, probs, round(1.0 - level, 2))
@@ -448,15 +450,19 @@ def render(rep):
     o.append("\nOne run each. These systems always give a command, so wrong is 100%% minus right. %s\n"
              % TEXT["earlier"])
 
-    o.append("## G: does the guarantee hold?\n")
-    o.append("The share of test rows whose set holds the truth, \"none of these\" counting as a label. It holds when "
-             "the 95%% interval reaches the target. The last column deals the %d rows at random into calibration and "
-             "test 1,000 times, where the theory promises the target.\n" % rep["rows"]["all"])
-    o.append("| score | target | coverage on test | holds | mean over random deals |\n|---|---|---|---|---|")
+    o.append("## G: is coverage consistent with the target?\n")
+    o.append("The share of test rows whose set holds the truth, \"none of these\" counting as a label. Coverage is "
+             "consistent with the target when the 95%% interval reaches it, the pre-registered reading. That does not "
+             "show coverage at the target or above: the next column asks for that, the interval's lower end at the "
+             "target or above. The last column deals the %d rows at random into calibration and test 1,000 times, "
+             "where the theory promises the target.\n" % rep["rows"]["all"])
+    o.append("| score | target | coverage on test | consistent with it | shown to reach it | mean over random deals |"
+             "\n|---|---|---|---|---|---|")
     for score, s in rep["scores"].items():
         for name, g in s["guarantee"].items():
-            o.append("| %s | %s | %s%% [%s, %s] | %s | %s%% |" % (
-                NAMES[score], name, g["coverage"], g["ci95"][0], g["ci95"][1], "yes" if g["holds"] else "**no**",
+            o.append("| %s | %s | %s%% [%s, %s] | %s | %s | %s%% |" % (
+                NAMES[score], name, g["coverage"], g["ci95"][0], g["ci95"][1],
+                "yes" if g["consistent"] else "**no**", "yes" if g["reaches"] else "no",
                 g["resplit"]["mean"]))
     o.append("")
 
