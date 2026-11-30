@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "src"))
@@ -208,3 +210,85 @@ def test_every_scored_run_persists_its_execution_records():
         src = (REPO / "scripts" / name).read_text(encoding="utf-8")
         assert "write_exec_log(" in src, "%s scores but keeps nothing" % name
         assert split in src, "%s writes the log under the wrong name" % name
+
+
+# ------------------------------------------------- where a run writes its files
+
+def _args(**over):
+    a = SimpleNamespace(run_name=None, out_dir=None, adapter=None, condition="zero-shot",
+                        limit=None, split="test", overwrite=False)
+    a.__dict__.update(over)
+    return a
+
+
+def test_a_limited_run_gets_its_own_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(baseline, "REPO", tmp_path)
+    reg = {"name": "m"}
+    assert baseline.run_folder(_args(), reg, 429) == tmp_path / "runs" / "m"
+    assert baseline.run_folder(_args(limit=5), reg, 5) == tmp_path / "runs" / "m-limit5"
+    assert baseline.run_folder(_args(limit=5, run_name="mine"), reg, 5) == tmp_path / "runs" / "mine"
+
+
+def test_a_smaller_run_never_overwrites_a_larger_one(tmp_path):
+    d = tmp_path / "full"
+    d.mkdir()
+    (d / "baseline_test.json").write_text(json.dumps({"n": 429}))
+    with pytest.raises(SystemExit, match="429-case run"):
+        baseline.run_folder(_args(out_dir=str(d), limit=5), {"name": "m"}, 5)
+    assert baseline.run_folder(_args(out_dir=str(d), limit=5, overwrite=True), {"name": "m"}, 5) == d
+    assert baseline.run_folder(_args(out_dir=str(d)), {"name": "m"}, 429) == d      # a rerun of the same size
+
+
+def test_publish_moves_every_finished_file_into_place(tmp_path):
+    final = [tmp_path / "completions_test.jsonl", tmp_path / "baseline_test.json"]
+    for p in final:
+        p.write_text("old")
+        p.with_name(p.name + ".partial").write_text("new")
+    baseline.publish(final)
+    assert [p.read_text() for p in final] == ["new", "new"]
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_a_rerun_killed_while_publishing_leaves_no_summary(tmp_path, monkeypatch):
+    """The four files moved one after another with the old summary still in place, so a
+    kill part-way left new completions beside the old scores, and the drivers, which take
+    the summary's presence for a finished pass, kept the mix."""
+    names = ("completions_test.jsonl", "preds_test.jsonl", "exec_test.jsonl", "baseline_test.json")
+    final = [tmp_path / n for n in names]
+    for p in final:
+        p.write_text("old " + p.name)
+        p.with_name(p.name + ".partial").write_text("new " + p.name)
+    real, moved = Path.replace, []
+
+    def replace(self, target):
+        moved.append(self.name)
+        if len(moved) == 2:
+            raise KeyboardInterrupt("killed between two moves")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(KeyboardInterrupt):
+        baseline.publish(final)
+    assert final[0].read_text() == "new completions_test.jsonl" and final[1].read_text() == "old preds_test.jsonl"
+    assert not final[3].exists()                                    # no marker: the pass did not finish
+    monkeypatch.setattr(Path, "replace", real)
+    final[0].with_name(final[0].name + ".partial").write_text("new " + final[0].name)
+    baseline.publish(final)
+    assert [p.read_text() for p in final] == ["new " + n for n in names]
+    src = (REPO / "scripts" / "baseline.py").read_text(encoding="utf-8")
+    assert 'summary["files"] = {p.name: file_digest(part(p)) for p in (comp_path, preds_path, exec_path)}' in src
+
+
+def test_a_reader_can_tell_a_finished_pass_from_a_folder_written_into_since(tmp_path):
+    names = ("completions_test.jsonl", "preds_test.jsonl", "exec_test.jsonl")
+    for n in names:
+        (tmp_path / n).write_text("rows of " + n)
+    summary = tmp_path / "baseline_test.json"
+    summary.write_text(json.dumps({"n": 3, "files": {n: baseline.file_digest(tmp_path / n) for n in names}}))
+    assert baseline.generation_problem(summary) is None
+    (tmp_path / names[0]).write_text("rows of a later, unfinished pass")
+    assert "completions_test.jsonl is not the file baseline_test.json was written for" in baseline.generation_problem(summary)
+    (tmp_path / names[0]).unlink()
+    assert baseline.generation_problem(summary).endswith("completions_test.jsonl is missing")
+    summary.write_text(json.dumps({"n": 3}))                       # a summary from before the digests
+    assert baseline.generation_problem(summary) is None
+    assert "cannot be read" in baseline.generation_problem(tmp_path / "absent.json")

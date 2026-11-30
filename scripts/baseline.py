@@ -55,6 +55,7 @@ Usage:
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -294,6 +295,73 @@ def summarize(cases, records, scored, reg, args, versions) -> dict:
     }
 
 
+def run_folder(args, reg, n_cases):
+    """Where this run writes, decided before the model loads.
+
+    A limited (smoke) run gets its own default name, so it never lands on the
+    full run's files. A folder that already holds a larger run of this split is
+    refused unless --overwrite is given: its completions would be truncated the
+    moment generation starts."""
+    if not args.run_name:
+        args.run_name = reg["name"] + ("-" + args.condition if args.adapter else "")
+        if args.limit:
+            args.run_name += "-limit%d" % args.limit
+    out_dir = pathlib.Path(args.out_dir) if args.out_dir else REPO / "runs" / args.run_name
+    prior = out_dir / ("baseline_%s.json" % args.split)
+    if prior.exists() and not getattr(args, "overwrite", False):
+        try:
+            n_prior = json.loads(prior.read_text(encoding="utf-8")).get("n")
+        except (OSError, ValueError):
+            n_prior = None
+        if n_prior is not None and n_prior > n_cases:
+            raise SystemExit("%s already holds a %d-case run of %s; this run has %d cases. "
+                             "Give it another --out-dir or --run-name, or pass --overwrite."
+                             % (out_dir, n_prior, args.split, n_cases))
+    return out_dir
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def generation_problem(summary_path):
+    """Why the files beside a run's summary are not the ones it was written for, or
+    None when they are. The summary records a digest of each file published with it,
+    so a reader can tell a finished pass from a folder something else has written
+    into since. A summary from before the digests were recorded has nothing to check
+    and passes."""
+    summary_path = pathlib.Path(summary_path)
+    try:
+        recorded = json.loads(summary_path.read_text(encoding="utf-8")).get("files") or {}
+    except (OSError, ValueError, AttributeError) as exc:
+        return "%s cannot be read (%s)" % (summary_path, exc)
+    for name, digest in recorded.items():
+        path = summary_path.with_name(name)
+        if not path.is_file():
+            return "%s is missing" % path
+        if file_digest(path) != digest:
+            return "%s is not the file %s was written for" % (path, summary_path.name)
+    return None
+
+
+def publish(paths):
+    """Move each finished `<name>.partial` into place. The LAST path is the run's
+    completion marker, the summary every driver looks for. The summary already there is
+    taken away first and the new one arrives last. Moving four files is four steps, and
+    a rerun killed between them used to leave new completions beside the old summary,
+    which a driver read as a finished pass. Now it leaves no summary, so the pass runs
+    again."""
+    *files, marker = paths
+    marker.unlink(missing_ok=True)
+    for final in files + [marker]:
+        partial = final.with_name(final.name + ".partial")
+        partial.replace(final)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", required=True, help="registry name in configs/models.yaml")
@@ -317,6 +385,8 @@ def main() -> int:
                     help="how the base weights are held: bf16, or nf4 (QLoRA 4-bit "
                          "storage); auto = whatever the adapter was trained on, "
                          "and bf16 without an adapter")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="replace a larger run's files in the same folder")
     args = ap.parse_args()
     if args.base_dtype == "auto":
         args.load_in_4bit = resolve_base_quant(args.adapter) if args.adapter else False
@@ -327,13 +397,11 @@ def main() -> int:
     reg = load_registry(args.model)
     args.split = pathlib.Path(args.cases).stem
     args.condition = args.condition or ("sft" if args.adapter else "zero-shot")
-    if not args.run_name:
-        args.run_name = reg["name"] + ("-" + args.condition if args.adapter else "")
-    out_dir = pathlib.Path(args.out_dir) if args.out_dir else REPO / "runs" / args.run_name
-    out_dir.mkdir(parents=True, exist_ok=True)
     cases = load_jsonl(args.cases)
     if args.limit:
         cases = cases[:args.limit]
+    out_dir = run_folder(args, reg, len(cases))
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     import torch
     import transformers
@@ -352,7 +420,11 @@ def main() -> int:
         time.time() - t0, torch.cuda.get_device_name(0)), flush=True)
 
     comp_path = out_dir / ("completions_%s.jsonl" % args.split)
-    with comp_path.open("w", encoding="utf-8") as comp:
+    preds_path = out_dir / ("preds_%s.jsonl" % args.split)
+    exec_path = out_dir / ("exec_%s.jsonl" % args.split)
+    summary_path = out_dir / ("baseline_%s.json" % args.split)
+    part = lambda p: p.with_name(p.name + ".partial")              # noqa: E731
+    with part(comp_path).open("w", encoding="utf-8") as comp:
         seen = []
 
         def on_record(rec):
@@ -367,8 +439,7 @@ def main() -> int:
         records, preds = generate_predictions(model, tok, cases, reg,
                                               args.max_new_tokens, on_record)
 
-    preds_path = out_dir / ("preds_%s.jsonl" % args.split)
-    with preds_path.open("w", encoding="utf-8") as fh:
+    with part(preds_path).open("w", encoding="utf-8") as fh:
         for cid in sorted(preds):
             fh.write(json.dumps(preds[cid]) + "\n")
 
@@ -379,9 +450,8 @@ def main() -> int:
     # The sandbox runs just happened; keeping them costs one pass over a dict
     # and saves every consumer (error analysis, GRPO reward work) from
     # re-executing the whole split to find out what vim said.
-    exec_path = out_dir / ("exec_%s.jsonl" % args.split)
     print("  %d execution records -> %s" % (
-        write_exec_log(str(exec_path), cases, scored), exec_path), flush=True)
+        write_exec_log(str(part(exec_path)), cases, scored), exec_path), flush=True)
 
     versions = {"torch": torch.__version__, "transformers": transformers.__version__,
                 "python": platform.python_version(), "vim": vim_version(),
@@ -393,8 +463,10 @@ def main() -> int:
         mode = wandb_mode()
         args.wandb_state = "online" if mode == "online" else "offline (no API key)"
     summary = summarize(cases, records, scored, reg, args, versions)
-    (out_dir / ("baseline_%s.json" % args.split)).write_text(
-        json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    # the summary names the files it was computed from, so a reader can tell one run's set from a mix
+    summary["files"] = {p.name: file_digest(part(p)) for p in (comp_path, preds_path, exec_path)}
+    part(summary_path).write_text(json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    publish([comp_path, preds_path, exec_path, summary_path])     # the summary last: it marks the run complete
     if args.wandb:
         run = wandb.init(project="vimBot", name="baseline-%s-%s" % (args.run_name, args.split),
                          mode=mode,
