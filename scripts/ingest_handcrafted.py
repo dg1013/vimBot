@@ -10,9 +10,12 @@ command in the sandboxed executor. Nothing is taken from the draft on trust:
   * the buffer must change — no-ops are banned outright (reward hacking)
   * if the draft states an expected_after, vim must agree with it
     (line-list comparison); a disagreement rejects the draft — that is the
-    same agreement gate the emulator intake used
+    same agreement gate the emulator intake used. An empty or blank one is a
+    statement like any other: only a draft with no such field (or null) has
+    stated nothing
   * the instruction must survive apply_instructions.leaks against the command
-  * the cursor must exist in buffer_before (a lesson from a mined row)
+  * the cursor must exist in buffer_before (a lesson from a mined row); its
+    column counts bytes, as vim's does
   * duplicates are rejected against every existing v3 source and within the
     batch, on both (instruction, buffer_before) and (buffer, cursor, command)
 
@@ -28,11 +31,13 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
+import cursor_cols                      # noqa: E402  (one rule for where a cursor may be)
 from executor import run_vim            # noqa: E402
 from apply_instructions import leaks    # noqa: E402
 from make_v3_emulator import guess_tier  # noqa: E402  (one heuristic, no drift)
@@ -156,12 +161,9 @@ def gate(d, i, pairs, triples, allow_paraphrase=False):
     except (TypeError, ValueError, IndexError):
         return None, "cursor must be [line, col]"
 
-    lines = norm(buf) or [""]
-    if not (1 <= cur[0] <= len(lines)):
-        return None, "cursor line %d outside the %d-line buffer" % (cur[0], len(lines))
-    if not (1 <= cur[1] <= max(1, len(lines[cur[0] - 1]) + 1)):
-        return None, ("cursor col %d outside line %d (%d chars)"
-                      % (cur[1], cur[0], len(lines[cur[0] - 1])))
+    why = cursor_cols.problem(norm(buf) or [""], cur)
+    if why:
+        return None, why
 
     why = leaks(ins, cmd, cmd)
     if why:
@@ -178,9 +180,14 @@ def gate(d, i, pairs, triples, allow_paraphrase=False):
     if norm(after) == norm(buf):
         return None, "no-op: the buffer did not change (banned by the data rules)"
 
+    # Every stated result is compared, an empty or blank one included: three
+    # spaces used to count as nothing stated, and vim's answer went in as gold.
     exp = d.get("expected_after")
-    if exp is not None and str(exp).strip() != "" and norm(exp) != norm(after):
-        return None, "vim disagrees.\n" + diff_block(norm(exp), norm(after))
+    if exp is not None:
+        if not isinstance(exp, str):
+            return None, "expected_after must be text, got %s" % type(exp).__name__
+        if norm(exp) != norm(after):
+            return None, "vim disagrees.\n" + diff_block(norm(exp), norm(after))
 
     pk = (norm_ins(ins), buf)
     tk = (buf, tuple(cur), cmd)
@@ -194,13 +201,15 @@ def gate(d, i, pairs, triples, allow_paraphrase=False):
         # reject unless explicitly allowed, and the kinship is recorded so
         # split clustering can keep the pair together.
         if not allow_paraphrase:
+            m = _BATCH.match(triples[tk])
             return None, ("duplicate (buffer, cursor, command) of %s — a "
                           "differently-worded instruction for the same edit "
                           "is a paraphrase; pass --allow-paraphrase to admit "
-                          "it deliberately" % triples[tk])
+                          "it deliberately"
+                          % ("draft[%s] of this batch" % m.group(1) if m else triples[tk]))
         paraphrase_of = triples[tk]
     pairs.add(pk)
-    triples.setdefault(tk, "batch[%d]" % i)
+    triples.setdefault(tk, "batch[%d]" % i)     # no id exists yet: assign_ids puts it in
 
     row = {
         "id": None,                      # assigned after gating
@@ -224,6 +233,27 @@ def gate(d, i, pairs, triples, allow_paraphrase=False):
     if paraphrase_of:
         row["paraphrase_of"] = paraphrase_of
     return row, None
+
+
+_BATCH = re.compile(r"batch\[(\d+)\]\Z")
+
+
+def assign_ids(good, max_id):
+    """Number the accepted rows, and name each in-batch paraphrase's parent by its id.
+
+    `good` is [(place in the batch, row)]. While the batch is gated, a draft
+    that rewords an earlier draft of the same batch can name it only by its
+    place: no id exists yet. That stand-in used to be written out as it was.
+    It names no row, and the same stand-in in a later batch tied unrelated
+    rows together when the splits were built."""
+    ids = {}
+    for k, (i, row) in enumerate(good, start=max_id + 1):
+        row["id"] = ids[i] = "hc-%04d" % k
+    for _, row in good:
+        m = _BATCH.match(row.get("paraphrase_of") or "")
+        if m:
+            row["paraphrase_of"] = ids[int(m.group(1))]
+    return [row for _, row in good]
 
 
 def main():
@@ -256,10 +286,9 @@ def main():
         else:
             row["instruction_provenance"] = args.provenance
             row["dataset"] = args.dataset
-            good.append(row)
+            good.append((i, row))
 
-    for k, row in enumerate(good, start=max_id + 1):
-        row["id"] = "hc-%04d" % k
+    good = assign_ids(good, max_id)
 
     print("drafts given   : %d" % len(drafts))
     print("passed the gate: %d" % len(good))
