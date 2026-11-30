@@ -115,6 +115,27 @@ def test_a_pause_stops_the_wait_for_a_card_at_once_and_the_card_stays_untouched(
     assert int(out.split("seconds=")[1].split()[0]) <= 15                   # within one 10-second check
 
 
+def _timing_without_an_idle_card(wait_idle):
+    script = """
+    set -u
+    export RUN=$(mktemp -d)
+    source %s
+    card() { echo 0,0; }; procs() { echo 0; }; is_up() { return 0; }; stop_ep() { :; }; start_ep() { :; }
+    wait_idle() { %s }
+    stub() { echo run >> "$RUN/calls"; }
+    step timing 27b stub > /dev/null
+    echo "rc=$?"; cat "$RUN/calls" 2>/dev/null; ls "$RUN"
+    """ % (HERE / "run.sh", wait_idle)
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30).stdout
+
+
+def test_a_failed_wait_for_an_idle_card_is_never_timed_or_marked_done():
+    out = _timing_without_an_idle_card("return 1;")                       # MAX_WAIT passed
+    assert "rc=1" in out and "run" not in out.split() and "done_timing" not in out
+    out = _timing_without_an_idle_card('touch "$RUN/PAUSE"; return 1;')   # paused while waiting
+    assert "rc=2" in out and "run" not in out.split() and "done_timing" not in out
+
+
 def test_same_answer_needs_mode_and_command():
     want = {"command": "dd", "mode": "keys"}
     assert A.same_answer(("keys", "dd"), want) and A.same_answer(["keys", "dd"], want)

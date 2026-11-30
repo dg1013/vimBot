@@ -113,7 +113,13 @@ step() {   # name phase command...: 0 done; 1 gave up; 2 paused; 3 a gate failed
     if ! is_up "$phase"; then
       if ! start_phase "$phase" >> "$log" 2>&1; then status "$name: could not start the $phase endpoints"; rc=1; continue; fi
     fi
-    case "$name" in pool_timing|timing) wait_idle ours >> "$log" 2>&1 ;; esac    # one-at-a-time latencies
+    case "$name" in
+      pool_timing|timing)            # one-at-a-time latencies: never timed on a card that was not idle
+        if ! wait_idle ours >> "$log" 2>&1; then
+          if [ -f "$RUN/PAUSE" ]; then status "$name: paused while waiting for an idle card"; return 2; fi
+          status "$name: no idle card in $((MAX_WAIT / 3600)) h; not timed"; return 1
+        fi ;;
+    esac
     status "$name: start (attempt $attempt)"
     "$@" >> "$log" 2>&1
     rc=$?
