@@ -37,11 +37,11 @@ for post-training.
 | gold self-check | 7,522 / 7,522 — every case's own command reproduces its buffer (2026-09-25) |
 | splits | train 6,548 · val 545 · test 429 (test v2), frozen by id, no template or command spanning two splits |
 | human verification | **429 / 429** test rows carry a human verdict against their current text; the 54 rows no sampled answer solved in the pass@k run were re-read on 2026-09-25 (31 reworded, 16 dropped) |
-| baseline → SFT → GRPO | qwen3.5-4b zero-shot exec-match 13.8% → 49.4% after SFT round 1 → **54.3%** after GRPO and one difficulty-gated GRPO epoch, at 16 output tokens per answer (429-row test v2; this is the served 4B adapter) |
+| baseline → SFT → GRPO | qwen3.5-4b zero-shot exec-match 13.8% → 48.3% after SFT round 1 → **54.3%** after GRPO and one difficulty-gated GRPO epoch, at 16 output tokens per answer (429-row test v2; all three greedy on the same stack, the SFT row re-measured on it 2026-11-24; this is the served 4B adapter) |
 | asking first | the served 4B asks one clarifying question when its top sampled answer holds at most 5 of 8 samples: **59.7%** on test v2, asking on 40% of rows (+35 / −12 rows against never asking, McNemar p = 0.001; 2026-10-10) |
 | served, one RTX 3090 | vLLM: the 4B's greedy answer 54.3% at 0.16 s p50 and $0.005 per 1,000 solved; the pooled pick (4 + 4 samples from the 4B and the 9B, the 4B as verifier) **66.0%** at 0.84 s and $0.11 per 1,000 solved, at a stated $0.30 per GPU-hour (2026-10-19/21) |
 | size ablation | identical recipe on 0.8B / 2B / 4B / 9B: full-val exec-match 27.0 / 34.1 / 44.4 / 48.3%; the 4B stays primary (2026-09-10) |
-| tests | **1,664 green** (2026-11-09): 1,057 in `tests/`, 607 across the 40 `scripts/` folders, each folder run on its own; 9 skip by design. A fresh clone has no dataset, so there 1,577 pass and 74 skip (its 14 gold-case checks become one skip) |
+| tests | **1,828 green** (2026-11-29): 1,061 in `tests/`, 767 across the 47 `scripts/` folders, each folder run on its own; 9 skip by design. A fresh clone has no dataset, so there 1,733 pass and 82 skip (its 14 gold-case checks become one skip) |
 
 The dataset, its splits and the run outputs behind these numbers are not
 published in this repository.
