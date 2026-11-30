@@ -16,6 +16,19 @@ import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+CKPT = REPO / "scripts" / "checkpoints.py"       # what the driver asks whether a checkpoint can be resumed from
+
+
+def safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
+def sh_checkpoint(path):
+    """Shell lines that write a checkpoint the trainers accept."""
+    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
+            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
 for p in (REPO / "src", REPO / "scripts", HERE):
     sys.path.insert(0, str(p))
 LOCAL = (REPO / "data" / "splits" / "val.jsonl").exists() and (REPO / "runs" / "grpo_opd_2026-11-04").exists()
@@ -283,7 +296,7 @@ def oneliner(name, src=DRIVER):
 def harness(tmp_path, *names, before=""):
     """The named functions of run.sh, with the card, the clock and python stubbed."""
     fns = "\n".join(function(n).replace("sleep 10", "sleep 0.01") for n in names)
-    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
+    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "CKPT=%s" % CKPT, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
                       "PAUSED_RC=3", "POLL=0.05", "SLOW_STEP_S=30", "MODEL=m", "ALPHA=0.5", "VAL=val.jsonl",
                       "CONTROL_RUN=ctl", "VERIFIER=v", "VERIFIER_INIT=vi", "SAMPLE_SEED=1", "SAMPLE_CALL=4", "PY=true",
                       "FREE_MIB=4500", "FREE_UTIL=60", "MAX_WAIT=600",
@@ -383,7 +396,7 @@ wait_idle; echo $? > paused_rc
 def test_a_paused_round_stops_a_failed_one_resumes_and_a_half_written_checkpoint_does_not_count(tmp_path):
     script = harness(tmp_path, "has_checkpoint", "grpo_round") + """
 mkdir -p adapter arm/checkpoint-50; touch adapter/adapter_config.json; echo row > probe
-touch arm/checkpoint-50/trainer_state.json arm/checkpoint-50/adapter_model.safetensors
+""" + sh_checkpoint("arm/checkpoint-50") + """
 watched() { echo "$*" >> calls.txt; return ${NEXT_RC}; }
 NEXT_RC=3 grpo_round 42 adapter probe; echo $? > paused_rc
 wc -l < calls.txt > paused_calls

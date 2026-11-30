@@ -17,6 +17,19 @@ import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+CKPT = REPO / "scripts" / "checkpoints.py"       # what the driver asks whether a checkpoint can be resumed from
+
+
+def safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
+def sh_checkpoint(path):
+    """Shell lines that write a checkpoint the trainers accept."""
+    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
+            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
 DISCOUNT = REPO / "scripts" / "grpo_discount"
 for p in (REPO / "src", REPO / "scripts", DISCOUNT, HERE):
     sys.path.insert(0, str(p))
@@ -440,7 +453,7 @@ def oneliner(name, src=DRIVER):
 def harness(tmp_path, *names, before=""):
     fns = "\n".join(function(n).replace("sleep 10", "sleep 0.01").replace('sleep "$WAIT_POLL"', "sleep 0.05")
                     for n in names)
-    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "RUN=run", "PREV=prev", "mkdir -p run prev",
+    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "CKPT=%s" % CKPT, "RUN=run", "PREV=prev", "mkdir -p run prev",
                       "STALL_MIN=30", "MAX_ATTEMPTS=3", "PAUSED_RC=3", "POLL=0.05", "WAIT_POLL=60", "SLOW_STEP_S=30",
                       "MODEL=m", "RHO=0.5", "COLLAPSE_DROP=8", "VAL=val.jsonl", "CONTROL_RUN=ctl", "VERIFIER=v",
                       "VERIFIER_INIT=vi", "SAMPLE_SEED=1", "SAMPLE_CALL=4", "PY=true",

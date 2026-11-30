@@ -26,6 +26,7 @@
 # Never edit this file while it runs: bash reads it as it goes.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 RUN=runs/grpo_discount_2026-11-11
 STEPS=${STEPS:-"check ref s42 s7"}
 MODEL=qwen3.5-4b
@@ -67,12 +68,8 @@ control_of() { echo "runs/qwen3.5-4b-opd27b-grpo-s$1"; }
 start_of() { $PY -c "import json; print(json.load(open('runs/qwen3.5-4b-opd27b-s$1/chosen.json'))['adapter'])"; }
 trap 'touch "$RUN/PAUSE"; status "signal received: taken as a pause request"' TERM INT
 
-has_checkpoint() {   # <folder>: a COMPLETE checkpoint-<step>/, the trainer's own test (trainer_state.json is written last)
-  local d
-  for d in "$1"/checkpoint-*/; do
-    if [ -f "$d/trainer_state.json" ] && [ -f "$d/adapter_model.safetensors" ]; then return 0; fi
-  done
-  return 1
+has_checkpoint() {   # <folder>: holds a checkpoint the trainer will resume from; the trainer's own test, from the same code
+  python3 "$CKPT" latest "$1" > /dev/null 2>&1
 }
 
 wait_idle() {   # 12 looks 10 s apart with the card free; a pause request ends the wait

@@ -21,6 +21,7 @@
 #   WAIT_PID=<pid> STEPS="seed2 seeds" bash scripts/distill_followup/run.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 RUN=runs/distill_followup_2026-10-31
 STEPS=${STEPS:-"seed2 seeds grpo1 test1 probe grpo2 test2 report"}
 WAIT_PID=${WAIT_PID:-}
@@ -111,7 +112,7 @@ grpo_round() {   # <name> <trainer> <adapter in> <out dir> [trainer args...]: re
   while [ $attempt -lt $MAX_ATTEMPTS ]; do
     attempt=$((attempt + 1))
     local resume=()
-    if ls -d "$out"/checkpoint-* > /dev/null 2>&1; then resume=(--resume); fi
+    if python3 "$CKPT" latest "$out" > /dev/null 2>&1; then resume=(--resume); fi
     status "$name: waiting for an idle card"
     wait_idle || return 1
     status "$name attempt $attempt ${resume[*]:-(fresh)}: from $adapter -> $out"

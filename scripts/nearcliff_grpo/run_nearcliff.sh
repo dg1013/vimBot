@@ -26,6 +26,7 @@ MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
 PAUSED_RC=3
 STATUS=$DIR/status.txt
 cd "$REPO" || exit 1
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 export PYTHONUNBUFFERED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p "$DIR" "$OUT"
 echo $$ > "$DIR/driver.pid"
@@ -73,7 +74,7 @@ else
   while [ $attempt -lt $MAX_ATTEMPTS ]; do
     attempt=$((attempt + 1))
     resume=()
-    if ls -d "$OUT"/checkpoint-* > /dev/null 2>&1; then resume=(--resume); fi
+    if python3 "$CKPT" latest "$OUT" > /dev/null 2>&1; then resume=(--resume); fi
     log "grpo attempt $attempt ${resume[*]:-(fresh)}: G $G x $PPS prompts, $steps steps"
     watched "$OUT/train.log" $PY scripts/train_grpo_gated.py --model $MODEL --adapter "$ADAPTER" \
         --train "$DIR/leg_train.jsonl" --run-name "$MODEL-grpo-nearcliff" --out-dir "$OUT" \
