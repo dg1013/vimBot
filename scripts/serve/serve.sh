@@ -17,6 +17,10 @@ SERVED_NAME=${SERVED_NAME:-$MODEL-served}   # not NAME: WSL exports NAME as the 
 PORT=${PORT:-8011}
 GPU_UTIL=${GPU_UTIL:-0.55}
 [ -f "$WEIGHTS/merge.json" ] || { echo "no merged weights at $WEIGHTS (run merge_adapter.py)" >&2; exit 2; }
+# merge.json is written last, with the tensor rename recorded in it; one without the
+# rename is from a merge that stopped part-way
+grep -q '"tensor_names"' "$WEIGHTS/merge.json" || {
+  echo "the merge at $WEIGHTS did not finish (merge.json records no tensor rename)" >&2; exit 2; }
 
 # conda run does not forward stdin, so the registry is read with -c
 reg='import sys, yaml; m = yaml.safe_load(open("configs/models.yaml"))["models"][sys.argv[1]]; print(m.get("max_seq_len", 2048), " ".join(m.get("vllm_extra_args") or []))'
