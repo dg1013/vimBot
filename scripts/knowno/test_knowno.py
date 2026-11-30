@@ -391,7 +391,9 @@ def test_report_runs_without_letters_or_picks_and_says_what_is_missing(tmp_path)
     v = rep["readings"]["V"]["asks~40%"]
     assert "Q" in v["main"] and "Q" in v["anyway"]
     text = report.render(rep)
-    assert "Not in this report yet" in text and "G: does the guarantee hold?" in text
+    assert "Not in this report yet" in text and "G: is coverage consistent with the target?" in text
+    for g in rep["scores"]["V"]["guarantee"].values():       # the lower end at the target implies the upper one
+        assert g["consistent"] == (g["ci95"][1] >= g["target"]) and (not g["reaches"] or g["consistent"])
     if rep["scores"]["V"]["levels"]["asks~40%"]["asks"] > 0:
         assert "not_picked" in v["main"] and "never put to the picker" in text
     assert report.headline(rep).startswith("report: V matched to 40% questions")
