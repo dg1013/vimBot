@@ -41,7 +41,7 @@ for post-training.
 | asking first | the served 4B asks one clarifying question when its top sampled answer holds at most 5 of 8 samples: **59.7%** on test v2, asking on 40% of rows (+35 / −12 rows against never asking, McNemar p = 0.001; 2026-10-10) |
 | served, one RTX 3090 | vLLM: the 4B's greedy answer 54.3% at 0.16 s p50 and $0.005 per 1,000 solved; the pooled pick (4 + 4 samples from the 4B and the 9B, the 4B as verifier) **66.0%** at 0.84 s and $0.11 per 1,000 solved, at a stated $0.30 per GPU-hour (2026-10-19/21) |
 | size ablation | identical recipe on 0.8B / 2B / 4B / 9B: full-val exec-match 27.0 / 34.1 / 44.4 / 48.3%; the 4B stays primary (2026-09-10) |
-| tests | **1,828 green** (2026-11-29): 1,061 in `tests/`, 767 across the 47 `scripts/` folders, each folder run on its own; 9 skip by design. A fresh clone has no dataset, so there 1,733 pass and 82 skip (its 14 gold-case checks become one skip) |
+| tests | **1,945 green** (2026-11-30): 1,146 in `tests/`, 799 across the 47 `scripts/` folders, each in its own process (`scripts/run_tests.py`); 9 skip by design. A fresh clone has no dataset, so there 1,843 pass and 89 skip (its 14 gold-case checks become one skip) |
 
 The dataset, its splits and the run outputs behind these numbers are not
 published in this repository.
@@ -76,6 +76,9 @@ python3 src/executor.py --file notes.txt --command 'dd' --mode keys --line 2 \
 # defaults live in configs/settings.toml; CLI flags win over it
 python3 src/executor.py --show-settings          # what is actually in effect
 python3 src/executor.py --settings my.toml ...   # use a different file
+
+# every test suite, each scripts/ folder in its own pytest process; exits 1 if any fails
+python3 scripts/run_tests.py
 ```
 
 The corpus is not published, so `cases.jsonl` is a file of your own: one

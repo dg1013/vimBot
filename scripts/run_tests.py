@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Run every test suite in the repo, each in its own pytest process.
+
+The suites are `tests/` and each folder under `scripts/` that holds test files.
+They do not run as one pytest session: experiment folders reuse module names
+(two `test_serve.py`, several `report.py` that a test imports by its bare
+name), and collected together one folder's module stands in for another's.
+One process per suite gives each its own modules, as its tests are written
+to run.
+
+The GPU is hidden from the tests (they are model-free) unless
+CUDA_VISIBLE_DEVICES is already set. Exit status 0 when every suite passes,
+a suite whose tests all skip included; 1 when any fails, errors or collects
+nothing.
+
+    python scripts/run_tests.py                       # every suite
+    python scripts/run_tests.py scripts/serve tests   # these suites
+    python scripts/run_tests.py --jobs 8 --list
+"""
+import argparse
+import concurrent.futures as cf
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+COUNTS = ("passed", "failed", "skipped", "errors", "error", "xfailed", "xpassed", "deselected")
+
+
+def discover(repo=REPO):
+    """`tests/`, then every folder under `scripts/` with a test_*.py, sorted."""
+    suites = ["tests"] if (repo / "tests").is_dir() else []
+    folders = {p.parent for p in (repo / "scripts").glob("*/test_*.py")}
+    return suites + sorted(str(f.relative_to(repo)) for f in folders)
+
+
+def counts(text):
+    """The numbers in pytest's last summary line, `error` folded into `errors`."""
+    lines = [l for l in text.splitlines() if re.search(r"\b(passed|failed|skipped|errors?|no tests ran)\b", l)]
+    found = {k: int(n) for n, k in re.findall(r"(\d+) (%s)\b" % "|".join(COUNTS), lines[-1] if lines else "")}
+    if "error" in found:
+        found["errors"] = found.pop("error") + found.get("errors", 0)
+    return found
+
+
+def run(suite, env, repo=REPO):
+    t0 = time.time()
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", suite],
+                          cwd=repo, env=env, capture_output=True, text=True)
+    text = done.stdout + done.stderr
+    return {"suite": suite, "rc": done.returncode, "seconds": round(time.time() - t0, 1),
+            "ok": done.returncode == 0, **counts(text), "output": text}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("suites", nargs="*", help="folders or files to run (default: every suite)")
+    ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="suites at a time")
+    ap.add_argument("--list", action="store_true", help="print the suites and exit")
+    args = ap.parse_args(argv)
+    suites = args.suites or discover()
+    if args.list:
+        print("\n".join(suites))
+        return 0
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env.setdefault("CUDA_VISIBLE_DEVICES", "")
+    results = []
+    with cf.ThreadPoolExecutor(max(1, args.jobs)) as ex:
+        for r in ex.map(lambda s: run(s, env), suites):
+            results.append(r)
+            print("%s  %-36s %s  [%.0f s]" % ("ok  " if r["ok"] else "FAIL", r["suite"],
+                                              ", ".join("%d %s" % (r[k], k) for k in COUNTS if r.get(k)) or
+                                              "rc %d" % r["rc"], r["seconds"]), flush=True)
+    bad = [r for r in results if not r["ok"]]
+    for r in bad:
+        print("\n==== %s (rc %d)\n%s" % (r["suite"], r["rc"], "\n".join(r["output"].splitlines()[-40:])))
+    total = {k: sum(r.get(k, 0) for r in results) for k in ("passed", "failed", "skipped", "errors")}
+    print("\n%d suites: %s; %d failed" % (len(results), ", ".join("%d %s" % (v, k) for k, v in total.items()),
+                                          len(bad)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
