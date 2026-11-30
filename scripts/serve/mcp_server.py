@@ -6,8 +6,9 @@ Tools:
     vimBot_translate(instruction, buffer, cursor_line=1, cursor_col=1)
         -> {"type": "command", "mode", "command", "paste", ...}
            or {"type": "question", "question", "dialogue_id", ...}
+           or {"type": "refused", "reason", ...}: the scope screen refused the answer
     vimBot_reply(dialogue_id, reply)
-        -> {"type": "command", ...}: the command after the user's answer
+        -> {"type": "command", ...}: the command after the user's answer, or "refused"
 
 It only produces commands or a question: nothing is ever applied (the
 execution boundary). Its one execution is the sample rule's check, in the testing sandbox
