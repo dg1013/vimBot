@@ -10,7 +10,9 @@ think block the generating turn gets, which is a prompt the model was never
 measured on.
 
 Stops are baseline.stop_token_ids (EOS plus the registry's single-token
-stops), as in generation for the results table. Stdlib HTTP only.
+stops), as in generation for the results table, and output tokens are
+counted as it counts them: the ids the server generated, less a final stop
+token. Stdlib HTTP only.
 """
 import json
 import pathlib
@@ -49,7 +51,8 @@ class Endpoint:
         the GRPO probe that measured the sample rule."""
         body = {"model": self.name, "prompt": text, "max_tokens": max_tokens,
                 "temperature": temperature, "top_p": 1.0, "n": n,
-                "stop_token_ids": self.stop_ids, "skip_special_tokens": True}
+                "stop_token_ids": self.stop_ids, "skip_special_tokens": True,
+                "return_token_ids": True}
         if stop:
             body["stop"] = stop
         if seed is not None:
@@ -66,9 +69,22 @@ class Endpoint:
         choices = sorted(out["choices"], key=lambda c: c["index"])
         texts = [c["text"] for c in choices]
         return {"texts": texts,
-                "output_tokens": [len(self.tok.encode(t, add_special_tokens=False)) for t in texts],
+                "output_tokens": [self.generated(c) for c in choices],
                 "prompt_tokens": out.get("usage", {}).get("prompt_tokens"),
                 "latency_s": round(latency, 4)}
+
+    def generated(self, choice):
+        """The tokens one choice generated, as baseline.generate_predictions counts them:
+        every id the server returns, less a final stop token. Re-encoding the text would
+        miscount: generated tokens can decode to text that encodes as fewer, and a stop
+        string is cut from the text before anyone sees it."""
+        ids = choice.get("token_ids")
+        if ids is None:
+            raise EndpointError("the endpoint at %s returned no token ids: it needs vLLM's "
+                                "return_token_ids" % self.url)
+        if ids and ids[-1] in self.stop_ids:
+            ids = ids[:-1]
+        return len(ids)
 
 
 def load(model="qwen3.5-4b", base_url="http://127.0.0.1:8011", served_name=None):
