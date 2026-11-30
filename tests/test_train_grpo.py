@@ -7,6 +7,7 @@ timeout retry, one execution per distinct command -- and that the policy is
 trained on the prompt it is served and judged by the harness it is measured by.
 """
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -253,10 +254,16 @@ def test_baseline_can_label_the_row():
 
 # --------------------------------------------------------- checkpoint resume
 
+def _safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
 def _complete_checkpoint(path):
-    path.mkdir()
-    for name in train_grpo.CHECKPOINT_COMPLETE:
-        (path / name).write_text("x")
+    path.mkdir(parents=True)
+    (path / "adapter_model.safetensors").write_bytes(_safetensors())
+    (path / "trainer_state.json").write_text('{"global_step": %d}' % train_grpo.checkpoint_step(path))
 
 
 def test_latest_checkpoint_picks_the_highest_complete_step(tmp_path):
@@ -315,10 +322,8 @@ def test_incomplete_checkpoint_is_skipped_never_resumed_from(tmp_path, capsys):
     """transformers writes trainer_state.json last; a kill mid-write leaves a
     directory the Trainer cannot resume from, and the driver would stop
     retrying on the resulting error."""
-    for step in (100, 150):
-        (tmp_path / ("checkpoint-%d" % step)).mkdir()
-    for name in train_grpo.CHECKPOINT_COMPLETE:
-        (tmp_path / "checkpoint-100" / name).write_text("x")
+    _complete_checkpoint(tmp_path / "checkpoint-100")
+    (tmp_path / "checkpoint-150").mkdir()
     (tmp_path / "checkpoint-150" / "adapter_model.safetensors").write_text("x")   # no state
     ck = train_grpo.latest_checkpoint(tmp_path)
     assert ck.name == "checkpoint-100"
@@ -326,6 +331,21 @@ def test_incomplete_checkpoint_is_skipped_never_resumed_from(tmp_path, capsys):
     assert (tmp_path / "checkpoint-150").exists(), "never deleted"
     assert train_grpo.checkpoint_complete(tmp_path / "checkpoint-100")
     assert not train_grpo.checkpoint_complete(tmp_path / "checkpoint-150")
+
+
+def test_a_truncated_or_mislabelled_trainer_state_is_not_resumed_from(tmp_path, capsys):
+    """A kill inside trainer_state.json's own write leaves the file there but cut short:
+    the Trainer would fail on it, and so would every retry the driver makes."""
+    for n in (50, 100, 150):
+        _complete_checkpoint(tmp_path / ("checkpoint-%d" % n))
+    (tmp_path / "checkpoint-150" / "trainer_state.json").write_text('{"global_step": 15')
+    (tmp_path / "checkpoint-100" / "trainer_state.json").write_text('{"global_step": 50}')
+    assert train_grpo.latest_checkpoint(tmp_path).name == "checkpoint-50"
+    out = capsys.readouterr().out
+    assert "checkpoint-150 (trainer_state.json does not parse)" in out
+    assert "checkpoint-100 (trainer_state.json is for step 50)" in out
+    assert not train_grpo.checkpoint_complete(tmp_path / "checkpoint-150")
+    assert (tmp_path / "checkpoint-150").exists(), "never deleted"
 
 
 def test_resume_orphans_a_best_adapter_from_a_step_past_the_checkpoint(tmp_path):

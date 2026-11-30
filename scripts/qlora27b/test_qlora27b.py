@@ -366,3 +366,10 @@ def test_built_probe_files_come_from_their_sources():
     assert len(probe) == P.PROBE_ROWS and all(train[c["id"]] == c for c in probe)
     pval = [json.loads(l)["id"] for l in (run / "probe_val.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(pval) == P.PROBE_VAL_ROWS and set(pval) <= val
+
+
+def test_the_separate_final_pass_reads_the_selection_the_harness_made():
+    rows = [{"step": 0, "exec_match_pct": 40.0}, {"step": 204, "exec_match_pct": 52.0},
+            {"step": 408, "exec_match_pct": 52.0}, {"step": 612, "exec_match_pct": 51.0}]
+    assert W.selected_row(rows)["step"] == 204          # the first of a tie, as HarnessEval.run
+    assert W.selected_row([]) == {}

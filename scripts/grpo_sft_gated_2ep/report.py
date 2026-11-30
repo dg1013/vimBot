@@ -111,12 +111,14 @@ def newest_step(folder):
 
 def expected_resume(source, resume_step=RESUME_STEP):
     """What a resume of `source` at `resume_step` must report: its evaluations so far, their best (the first of the
-    highest, the trainer's tie rule), and the groups its log holds."""
+    highest, the trainer's tie rule), and the groups its log holds up to that step (the resume moves later ones
+    aside, difficulty.trim_log)."""
     src = REPO / source
     rows = [r for r in C.load_jsonl(str(src / "eval_history.jsonl")) if r["step"] <= resume_step]
     best = max(rows, key=lambda r: (r["exec_match_pct"], -r["step"]))
     with open(src / "difficulty_log.jsonl", encoding="utf-8") as fh:
-        observations = sum(1 for line in fh if line.strip())
+        observations = sum(1 for line in fh
+                           if line.strip() and int(json.loads(line).get("step") or 0) <= resume_step)
     return {"rows": len(rows), "best": best["exec_match_pct"], "best_step": best["step"], "observations": observations}
 
 

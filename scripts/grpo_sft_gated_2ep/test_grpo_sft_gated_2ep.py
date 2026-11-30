@@ -13,11 +13,25 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 
 import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+CKPT = REPO / "scripts" / "checkpoints.py"       # what the driver asks whether a checkpoint can be resumed from
+
+
+def safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
+def sh_checkpoint(path):
+    """Shell lines that write a checkpoint the trainers accept."""
+    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
+            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
 LOCAL = ((REPO / "data" / "splits" / "val.jsonl").exists()
          and (REPO / "runs" / "qwen3.5-4b-sft-gated-s42" / "checkpoint-818").exists())
 local_only = pytest.mark.skipif(not LOCAL, reason="the splits and the 2026-11-23 rounds are local-only")
@@ -48,7 +62,7 @@ def oneliner(name, src=DRIVER):
 def harness(tmp_path, *names, before=""):
     """The named functions of run.sh, with the card, the clock and python stubbed."""
     fns = "\n".join(function(n) for n in names)
-    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
+    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "CKPT=%s" % CKPT, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
                       "PAUSED_RC=3", "POLL=0.05", "SLOW_STEP_S=30", "MODEL=m", "PY=true", "START=start",
                       "PROBE=probe.jsonl", "VAL=val.jsonl", "TEST=test.jsonl", "RESUME_STEP=818", "EPOCHS=2",
                       'STATE_FILES="%s"' % " ".join(STATE),
@@ -61,13 +75,16 @@ def bash(script):
     subprocess.run(["bash", "-c", script], timeout=60, check=True)
 
 
-def fake_round(root, seed, final=b"adapter-818", best=b"adapter-best"):
+ADAPTER_818 = safetensors(b"adapter-818")
+
+
+def fake_round(root, seed, final=ADAPTER_818, best=b"adapter-best"):
     """A finished one-epoch round as the 2026-11-23 driver leaves it, with made-up bytes."""
     d = root / ("runs/qwen3.5-4b-sft-gated-s%d" % seed)
     for sub in ("checkpoint-818", "checkpoint-800", "final", "best"):
         (d / sub).mkdir(parents=True)
     (d / "checkpoint-818" / "trainer_state.json").write_text('{"global_step": 818}')
-    (d / "checkpoint-818" / "adapter_model.safetensors").write_bytes(b"adapter-818")
+    (d / "checkpoint-818" / "adapter_model.safetensors").write_bytes(ADAPTER_818)
     (d / "checkpoint-818" / "optimizer.pt").write_bytes(b"adam")
     (d / "checkpoint-800" / "trainer_state.json").write_text('{"global_step": 800}')
     (d / "final" / "adapter_model.safetensors").write_bytes(final)
@@ -145,7 +162,7 @@ seed_state 42 kept; echo $? > kept_rc
     assert (dst / "checkpoint-818" / "optimizer.pt").read_bytes() == b"adam"          # the whole resume state
     rec = json.loads((dst / "seeded_from.json").read_text())
     assert rec["step"] == 818 and rec["source"] == "runs/qwen3.5-4b-sft-gated-s42"
-    assert rec["checkpoint_sha256"] == hashlib.sha256(b"adapter-818").hexdigest()
+    assert rec["checkpoint_sha256"] == hashlib.sha256(ADAPTER_818).hexdigest()
     assert rec["best_sha256"] == hashlib.sha256(b"adapter-best").hexdigest()
     assert (tmp_path / "bad_rc").read_text() == "1\n"
     assert not (tmp_path / "dst7").exists() and not (tmp_path / "dst7.copying").exists()
@@ -176,8 +193,7 @@ wc -l < calls.txt > n_calls
 def test_a_paused_continuation_stops_and_a_failed_one_resumes(tmp_path):
     script = harness(tmp_path, "has_checkpoint", "continue_round", before='seed_state() { return 0; }') + """
 mkdir -p start runs/qwen3.5-4b-sft-gated-2ep-s7/checkpoint-818; touch start/adapter_config.json
-touch runs/qwen3.5-4b-sft-gated-2ep-s7/checkpoint-818/trainer_state.json
-touch runs/qwen3.5-4b-sft-gated-2ep-s7/checkpoint-818/adapter_model.safetensors
+""" + sh_checkpoint("runs/qwen3.5-4b-sft-gated-2ep-s7/checkpoint-818") + """
 watched() { echo "$*" >> calls.txt; return ${NEXT_RC}; }
 NEXT_RC=3 continue_round 7; echo $? > paused_rc
 wc -l < calls.txt > paused_calls
@@ -281,6 +297,13 @@ def test_the_wiring_check_holds_on_a_good_continuation_and_names_each_fault(tmp_
 def test_expected_resume_keeps_the_steps_up_to_the_resume_only(tmp_path, report):
     src, _ = fake_continuation(tmp_path)
     assert report.expected_resume(src) == {"rows": 4, "best": 48.8, "best_step": 50, "observations": 3}
+
+
+def test_expected_resume_counts_only_the_log_rows_a_resume_keeps(tmp_path, report):
+    src, _ = fake_continuation(tmp_path)
+    with open(src / "difficulty_log.jsonl", "a", encoding="utf-8") as fh:
+        fh.write('{"id": "b", "step": 819}\n{"id": "c", "step": 818}\n')
+    assert report.expected_resume(src)["observations"] == 4
 
 
 def _views(n_right, n=40, test_right=None):
@@ -449,13 +472,19 @@ def test_the_guard_knows_the_driver_by_its_pid_and_command_and_never_takes_its_l
     assert not guard.driver_running(tmp_path)                   # no pid file
     (tmp_path / "driver.pid").write_text("%d\n" % os.getpid(), encoding="utf-8")
     assert not guard.driver_running(tmp_path)                   # alive, but not the driver
-    p = subprocess.Popen(["bash", "-c", "sleep 30", guard.DRIVER])
+    # The stand-in keeps its own command line (`bash -c "sleep 30" <driver>` turns into `sleep 30` once bash runs it),
+    # and says when it is up: until the child has exec'd, /proc shows the parent's command line, and a loaded machine
+    # can hold a child in that window long enough for the guard to look.
+    p = subprocess.Popen([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(30)", guard.DRIVER],
+                         stdout=subprocess.PIPE, text=True)
     try:
+        assert p.stdout.readline().strip() == "up"
         (tmp_path / "driver.pid").write_text("%d\n" % p.pid, encoding="utf-8")
         assert guard.driver_running(tmp_path)
     finally:
         p.kill()
         p.wait()
+        p.stdout.close()
     assert not guard.driver_running(tmp_path)                   # it exited
     assert "driver.lock" not in (HERE / "pace_guard.py").read_text(encoding="utf-8")
 

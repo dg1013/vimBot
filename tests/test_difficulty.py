@@ -387,3 +387,28 @@ def test_probe_help_needs_no_torch():
     p = subprocess.run([sys.executable, str(REPO / "scripts" / "probe_difficulty.py"), "--help"],
                        capture_output=True, text=True)
     assert p.returncode == 0 and "--num-generations" in p.stdout and "--ids" in p.stdout
+
+
+def test_trim_log_sets_aside_the_steps_a_resume_trains_again(tmp_path):
+    log = tmp_path / "difficulty_log.jsonl"
+    rows = [{"id": "p00", "k": 1, "G": 8, "step": s, "source": "train"} for s in (49, 50, 51, 52)]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows[:3]) + "not json\n"
+                   + json.dumps(rows[3]))                       # no newline at the end
+    assert difficulty.trim_log(log, 50) == (3, 2)
+    kept = log.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(l)["step"] for l in kept[:2]] == [49, 50] and kept[2] == "not json"
+    aside = [p for p in tmp_path.iterdir() if p.name.startswith("difficulty_log.after-50.")]
+    assert len(aside) == 1 and aside[0].suffix == ".jsonl"
+    assert [json.loads(l)["step"] for l in aside[0].read_text(encoding="utf-8").splitlines()] == [51, 52]
+    book = DifficultyBook(IDS)
+    assert book.load(log) == 2 and book.malformed == 1
+
+
+def test_trim_log_leaves_a_log_with_nothing_later_as_it_was(tmp_path):
+    log = tmp_path / "difficulty_log.jsonl"
+    text = (json.dumps({"id": "p00", "k": 1, "G": 8, "step": 50}) + "\n"
+            + json.dumps({"id": "p01", "k": 0, "G": 8}) + "\n")          # no step: an offline row
+    log.write_text(text)
+    assert difficulty.trim_log(log, 50) == (2, 0)
+    assert log.read_text() == text
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["difficulty_log.jsonl"]

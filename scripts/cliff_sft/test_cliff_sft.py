@@ -77,7 +77,9 @@ def test_the_copy_declares_itself():
 
 def test_shared_functions_are_the_originals():
     for name in ("build_dataset", "stratified_subset", "inference_mode", "make_callbacks",
-                 "resolved_targets", "stack_versions", "full_val_eval", "show_masked_batch"):
+                 "resolved_targets", "stack_versions", "full_val_eval", "show_masked_batch",
+                 "selected_step", "swap_in", "copy_in", "chosen_adapter", "limited", "refuse_to_replace",
+                 "read_history"):
         assert inspect.getsource(getattr(cliff, name)) == inspect.getsource(getattr(train_sft, name)), name
 
 
