@@ -63,6 +63,36 @@ def run_concurrent(fn, cases, conc):
                  "req_per_s": round(len(cases) / wall, 3), "p50_s": round(pct(lat, 50), 3), "p95_s": round(pct(lat, 95), 3)}
 
 
+def cost_row(throughput, pct_match, gpu_hour):
+    """GPU-seconds per request at the best measured concurrency, and per solved task at
+    `pct_match` (val exec-match, %). Without an accuracy the per-solved figures stay blank
+    rather than guessed: the timings stand on their own."""
+    best = max(throughput, key=lambda r: r["req_per_s"])
+    gpu_s = 1.0 / best["req_per_s"]
+    row = {"best_concurrency": best["concurrency"], "gpu_s_per_request": round(gpu_s, 3),
+           "val_exec_match": None if pct_match is None else round(pct_match, 1),
+           "gpu_s_per_solved": None, "usd_per_1000_solved": None}
+    if pct_match:
+        acc = pct_match / 100
+        row.update(gpu_s_per_solved=round(gpu_s / acc, 3),
+                   usd_per_1000_solved=round(gpu_s / acc * 1000 / 3600 * gpu_hour, 4))
+    else:
+        row["note"] = "no val accuracy for this pick: cost per solved task needs the accuracy pass"
+    return row
+
+
+def saved_pass_problem(saved, val):
+    """Why a saved accuracy pass cannot stand for the whole of val, or None if it can. A file
+    with one right answer out of three rows of val used to be re-scored as 33.3%."""
+    ids = [r.get("id") for r in saved]
+    if len(set(ids)) != len(ids):
+        return "%d rows for %d ids" % (len(ids), len(set(ids)))
+    want = {c["id"] for c in val}
+    if set(ids) != want:
+        return "%d of the %d val rows, %d ids that are not in val" % (len(set(ids) & want), len(want), len(set(ids) - want))
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", default=str(REPO / "runs" / "serve_pooled"))
@@ -72,6 +102,7 @@ def main():
     ap.add_argument("--skip-accuracy", action="store_true")
     args = ap.parse_args()
     out = pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)       # before any endpoint is asked anything: a new --out lost its first timings
     import endpoint as E
     import pooled as P
     from evaluate import score
@@ -82,6 +113,12 @@ def main():
     pp.pool = ThreadPoolExecutor(max_workers=128)
     val = load_jsonl(REPO / "data" / "splits" / "val.jsonl")
     report = {"gpu_hour_usd": args.gpu_hour, "memory_idle": gpu_mem()}
+    partial = out / "measure.partial.json"
+
+    def keep():
+        """Each finished phase goes to measure.partial.json at once, so a crash in a later one
+        keeps the timings already measured, and never touches an earlier run's measure.json."""
+        partial.write_text(json.dumps(report, indent=1) + "\n")
 
     def greedy(case):
         t0 = time.perf_counter()
@@ -104,17 +141,24 @@ def main():
         acc = {k: score(val, v)["n_match"] / len(val) for k, v in preds.items()}
         report["accuracy_val"] = {k: round(100 * v, 1) for k, v in acc.items()}
         report["accuracy_run"] = thr
-        with (out / "served_val.jsonl").open("w") as fh:
+        staged = out / "served_val.jsonl.partial"
+        with staged.open("w") as fh:
             for r in res:
                 fh.write(json.dumps({k: r[k] for k in ("id", "mode", "command", "latency_s", "sample_s", "score_s",
                                                        "output_tokens")}
                                     | {"candidates": [{"mode": c["mode"], "command": c["command"], "n": c["n"],
                                                        "from": c["from"], "score": c["score"]} for c in r["candidates"]]}) + "\n")
+        staged.replace(out / "served_val.jsonl")         # the name appears only once the whole pass is written
         print("accuracy on val:", report["accuracy_val"], thr, flush=True)
+        keep()
     elif (out / "served_val.jsonl").exists():
         # the accuracy pass of an earlier launch: re-score its saved picks (the 9B engine crashed
         # after it on 2026-10-19, so the timing phases were rerun on their own)
         saved = load_jsonl(out / "served_val.jsonl")
+        problem = saved_pass_problem(saved, val)
+        if problem:
+            sys.exit("%s is not a finished accuracy pass (%s): run without --skip-accuracy to make one"
+                     % (out / "served_val.jsonl", problem))
         preds = {"pooled": {}, "4b": {}, "9b": {}}
         for r in saved:
             if r["command"] is not None:
@@ -144,6 +188,7 @@ def main():
         lat[name] = row
         print("latency", name, row, flush=True)
     report["latency_one_at_a_time"] = lat
+    keep()
 
     # throughput at 1 / 8 / 32
     tp = {}
@@ -156,19 +201,15 @@ def main():
             tp[name].append(thr)
             print("throughput", name, thr, flush=True)
     report["throughput"] = tp
+    keep()
 
     # cost: GPU-seconds per request at the best measured throughput; per solved task by val accuracy
-    cost = {}
     acc_map = report.get("accuracy_val", {})
-    for name, key in (("single answer (4B greedy)", None), ("pooled pick", "pooled")):
-        best = max(tp[name], key=lambda r: r["req_per_s"])
-        gpu_s = 1.0 / best["req_per_s"]
-        acc = (acc_map.get(key) if key else 51.9) / 100           # 51.9%: the 4B single answer on val (recorded)
-        cost[name] = {"best_concurrency": best["concurrency"], "gpu_s_per_request": round(gpu_s, 3),
-                      "val_exec_match": round(100 * acc, 1), "gpu_s_per_solved": round(gpu_s / acc, 3),
-                      "usd_per_1000_solved": round(gpu_s / acc * 1000 / 3600 * args.gpu_hour, 4)}
-    report["cost"] = cost
+    report["cost"] = {name: cost_row(tp[name], acc_map.get(key) if key else 51.9, args.gpu_hour)
+                      for name, key in (("single answer (4B greedy)", None),   # 51.9%: the 4B single
+                                        ("pooled pick", "pooled"))}         # answer on val (recorded)
     (out / "measure.json").write_text(json.dumps(report, indent=1) + "\n")
+    partial.unlink(missing_ok=True)
     print(json.dumps(report["cost"], indent=1))
     return 0
 
