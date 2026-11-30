@@ -7,6 +7,7 @@ training-time score and the results-table score share one generation path.
 """
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -225,3 +226,110 @@ def test_cli_help_lists_the_qlora_flag():
     p = subprocess.run([sys.executable, str(REPO / "scripts" / "train_sft.py"), "--help"],
                        capture_output=True, text=True)
     assert p.returncode == 0 and "--load-in-4bit" in p.stdout
+
+
+# ------------------------------------- 12 h guard on a resume (2026-11-25)
+
+# The pattern the GRPO drivers grep the log for (grep -ao); they read the pace as the
+# match's second field, so the line's format is part of the guard's contract.
+GUARD_LINE = re.compile(r"\[guard\] [0-9.]* s/step.*projected")
+
+
+class _Clock:
+    """Stands in for the time module inside train_sft; the test moves it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+
+def _guard(monkeypatch, history=(), last_seconds=0.0, max_hours=12.0):
+    """The guard on a stub harness holding the two HarnessEval fields it reads. The
+    factory takes its base class, so no transformers is needed; eval_every is the GRPO
+    trainers' 50."""
+    clock = _Clock()
+    monkeypatch.setattr(train_sft, "time", clock)
+    _, WallClockGuard = train_sft.make_callbacks(object)
+    harness = SimpleNamespace(history=list(history), last_seconds=last_seconds)
+    return WallClockGuard(max_hours, harness, 50), harness, clock
+
+
+def _steps(guard, harness, clock, state, to, s_per_step, eval_s=194.0):
+    """The Trainer's on_step_end calls up to step `to`. HarnessEval is added before the
+    guard, so at each multiple of 50 its evaluation has run, and taken its seconds, by
+    the time the guard looks."""
+    while state.global_step < to:
+        state.global_step += 1
+        clock.now += s_per_step
+        if state.global_step % 50 == 0:
+            clock.now += eval_s
+            harness.last_seconds = eval_s
+            harness.history.append({"step": state.global_step, "eval_seconds": eval_s})
+        guard.on_step_end(None, state, None)
+
+
+def test_guard_probes_a_fresh_run_at_step_10_and_prints_what_it_always_did(monkeypatch, capsys):
+    """Step 0's evaluation runs before trainer.train(), so its 194 s price the 16 to come:
+    14.4 s x 818 steps + 16 x 194 s = 4.1 h, the number the guard gave before resumes
+    were handled, printed once."""
+    guard, harness, clock = _guard(monkeypatch, history=[{"step": 0, "eval_seconds": 194.0}],
+                                   last_seconds=194.0)
+    state = SimpleNamespace(global_step=0, max_steps=818)
+    guard.on_train_begin(None, state, None)
+    _steps(guard, harness, clock, state, to=100, s_per_step=14.4)
+    assert capsys.readouterr().out == (
+        "  [guard] 14.4 s/step over 818 steps + 16 evals -> 4.1 h projected\n")
+
+
+def test_guard_probes_a_resumed_run_at_its_own_start_plus_10(monkeypatch, capsys):
+    """The two-epoch continuations (2026-11-24) resumed at checkpoint-818 of 1,636, and the
+    guard waited for global step 10: no line, no stop. Now it probes at 828, paces the ten
+    steps this process ran (not 144 s over 828 steps), and prices the 16 evaluations after
+    818 at the newest row the resume kept, since this process has timed none yet. The
+    continuation reads like a fresh run of its length."""
+    kept = [{"step": 750, "eval_seconds": 180.0}, {"step": 800, "eval_seconds": 194.0}]
+    guard, harness, clock = _guard(monkeypatch, history=kept)
+    state = SimpleNamespace(global_step=818, max_steps=1636)      # what on_train_begin sees
+    guard.on_train_begin(None, state, None)
+    _steps(guard, harness, clock, state, to=827, s_per_step=14.4)
+    assert capsys.readouterr().out == ""
+    _steps(guard, harness, clock, state, to=828, s_per_step=14.4)
+    out = capsys.readouterr().out
+    assert out == "  [guard] 14.4 s/step over 818 steps + 16 evals -> 4.1 h projected\n"
+    assert GUARD_LINE.search(out) and out.split()[1] == "14.4"    # grep -o, then awk '{print $2}'
+    _steps(guard, harness, clock, state, to=1000, s_per_step=14.4)
+    assert capsys.readouterr().out == ""                          # once per process
+
+
+def test_guard_stops_a_resumed_run_projected_over_max_hours(monkeypatch, capsys):
+    """The 12 h guard now reaches a resumed run: at 60 s a step, 818 steps + 16 x 194 s is 14.5 h.
+    --max-hours 0 still turns the guard off."""
+    kept = [{"step": 800, "eval_seconds": 194.0}]
+    guard, harness, clock = _guard(monkeypatch, history=kept)
+    state = SimpleNamespace(global_step=818, max_steps=1636)
+    guard.on_train_begin(None, state, None)
+    with pytest.raises(SystemExit, match=r"projected 14\.5 h exceeds --max-hours 12\.0"):
+        _steps(guard, harness, clock, state, to=828, s_per_step=60.0)
+    assert GUARD_LINE.search(capsys.readouterr().out)
+
+    guard, harness, clock = _guard(monkeypatch, history=kept, max_hours=0)
+    state = SimpleNamespace(global_step=818, max_steps=1636)
+    guard.on_train_begin(None, state, None)
+    _steps(guard, harness, clock, state, to=900, s_per_step=60.0)
+    assert capsys.readouterr().out == ""
+
+
+def test_guard_takes_an_evaluation_inside_its_window_out_of_the_pace(monkeypatch, capsys):
+    """A paused run can resume a few steps short of an evaluation: from checkpoint-845 the
+    one at 850 falls inside the ten steps. Its 194 s are not training pace; left in, the
+    pace would read 33.8 s/step and the projection 8.3 h, not 4.0 h. And once this process
+    has timed an evaluation, that time prices the rest, not the older 120 s the resume
+    kept (3.7 h)."""
+    guard, harness, clock = _guard(monkeypatch, history=[{"step": 800, "eval_seconds": 120.0}])
+    state = SimpleNamespace(global_step=845, max_steps=1636)
+    guard.on_train_begin(None, state, None)
+    _steps(guard, harness, clock, state, to=855, s_per_step=14.4)
+    assert capsys.readouterr().out == (
+        "  [guard] 14.4 s/step over 791 steps + 16 evals -> 4.0 h projected\n")

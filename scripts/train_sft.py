@@ -336,26 +336,42 @@ def make_callbacks(base):
 
         Projected from ten real optimizer steps plus the measured cost of one
         evaluation, because a guess made before the run is not a projection.
+
+        The ten steps are this process's own. On a resume from checkpoint-N
+        the Trainer has put N in the state before on_train_begin, so the probe
+        is at N + 10 and the projection covers N to the end; a fresh run starts
+        at 0 and prints what it always did. An evaluation inside the ten steps
+        is taken out of the pace (a paused run can resume just short of one),
+        and until this process has timed one, the newest row of the history it
+        resumed with prices them.
         """
 
         def __init__(self, max_hours, evaluator, eval_every, probe_step=10):
             self.max_hours, self.evaluator = max_hours, evaluator
             self.eval_every, self.probe_step = eval_every, probe_step
             self.t0 = None
+            self.start_step, self.evals_before = 0, 0
 
         def on_train_begin(self, args, state, control, **kwargs):
             self.t0 = time.time()
+            self.start_step = state.global_step
+            self.evals_before = len(self.evaluator.history)
             return control
 
         def on_step_end(self, args, state, control, **kwargs):
-            if state.global_step != self.probe_step or not self.max_hours:
+            if state.global_step != self.start_step + self.probe_step or not self.max_hours:
                 return control
-            per_step = (time.time() - self.t0) / max(1, state.global_step)
-            evals_left = (state.max_steps // self.eval_every) if self.eval_every else 0
-            hours = (per_step * state.max_steps
-                     + evals_left * self.evaluator.last_seconds) / 3600
+            history = self.evaluator.history
+            in_window = sum(r.get("eval_seconds", 0.0) for r in history[self.evals_before:])
+            per_step = (time.time() - self.t0 - in_window) / self.probe_step
+            steps = state.max_steps - self.start_step
+            evals = ((state.max_steps // self.eval_every - self.start_step // self.eval_every)
+                     if self.eval_every else 0)
+            each = self.evaluator.last_seconds or (
+                history[-1].get("eval_seconds", 0.0) if history else 0.0)
+            hours = (per_step * steps + evals * each) / 3600
             print("  [guard] %.1f s/step over %d steps + %d evals -> %.1f h projected"
-                  % (per_step, state.max_steps, evals_left, hours), flush=True)
+                  % (per_step, steps, evals, hours), flush=True)
             if hours > self.max_hours:
                 raise SystemExit(
                     "projected %.1f h exceeds --max-hours %.1f (a run "
