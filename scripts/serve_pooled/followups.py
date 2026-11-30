@@ -32,6 +32,7 @@ import random
 import statistics
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -48,6 +49,12 @@ RECORDED = {"verifier-gated ask (4B, 20%)": {"val": 57.2, "test": 61.3},
             "sample rule round trip (4B, the deployed system)": {"val": 55.4, "test": 59.7},
             "always ask (4B)": {"val": 50.6, "test": 58.5}}
 REPLIES = REPO / "runs" / "clarify_2026-10-06" / "val" / "replies.jsonl"
+S8 = "4B 8 samples, no verifier (the sample rule's first turn)"
+# What the round trip really sends first: a greedy answer and 8 samples, together. Their
+# separate timings do not add up to what the two cost side by side, so they are timed together.
+FIRST_TURN = "4B greedy + 8 samples at once (the sample rule's first turn as deployed)"
+SYSTEM_NAMES = ("4B single answer (greedy)", "9B single answer (greedy)", "4B 8 samples + verifier (pick)",
+                "9B 8 samples + verifier (pick)", "pooled pick, 1 per model", "pooled pick, 4 per model", S8, FIRST_TURN)
 ASYM = ((8, 2), (8, 4), (4, 2), (8, 1), (4, 1),      # fewer 9B samples (the GPU-time view)
         (2, 4), (1, 4))                              # fewer 4B samples (the token frontier, 2026-10-20)
 SYMMETRIC = ((8, 8), (4, 4), (2, 2), (1, 1))
@@ -55,6 +62,17 @@ SYMMETRIC = ((8, 8), (4, 4), (2, 2), (1, 1))
 
 def load_jsonl(p):
     return [json.loads(line) for line in open(p) if line.strip()]
+
+
+def fmt(pattern, value):
+    """A measured number, or a dash where a timing-only run has none."""
+    return "—" if value is None else pattern % value
+
+
+def systems_missing(rep):
+    """The systems a report has not measured yet. The stage saves after each one, so a run
+    stopped after the first used to count as a finished stage with one system in it."""
+    return [name for name in SYSTEM_NAMES if name not in (rep.get("systems") or {})]
 
 
 def composed(base, q, a, rate):
@@ -108,6 +126,15 @@ def stage_systems(args, out, rep, e4, e9, val, score):
         r = e4.complete(e4.render(messages_for_case(case)), max_tokens=192, temperature=1.0, n=8)
         return {"id": case["id"], "output_tokens": sum(r["output_tokens"]), "latency_s": time.perf_counter() - t0}
 
+    def first_turn(case):   # the same turn as the round trip makes it: the greedy answer and the 8 samples at once
+        t0 = time.perf_counter()
+        prompt = e4.render(messages_for_case(case))
+        with ThreadPoolExecutor(max_workers=2) as two:
+            direct = two.submit(e4.complete, prompt, 192)
+            samples = two.submit(e4.complete, prompt, 192, temperature=1.0, n=8)
+            tokens = direct.result()["output_tokens"][0] + sum(samples.result()["output_tokens"])
+        return {"id": case["id"], "output_tokens": tokens, "latency_s": time.perf_counter() - t0}
+
     pools = {k: P.Pooled(e4, e9, k=k) for k in (1, 4, 8)}
     systems = [
         ("4B single answer (greedy)", greedy(e4), True),
@@ -116,10 +143,14 @@ def stage_systems(args, out, rep, e4, e9, val, score):
         ("9B 8 samples + verifier (pick)", lambda c: pools[8].answer(c, models=("9b",)), True),
         ("pooled pick, 1 per model", pools[1].answer, True),
         ("pooled pick, 4 per model", pools[4].answer, True),
-        ("4B 8 samples, no verifier (the sample rule's first turn)", samples8, False),
+        (S8, samples8, False),
+        (FIRST_TURN, first_turn, False),
     ]
-    res = {}
+    assert tuple(name for name, _, _ in systems) == SYSTEM_NAMES
+    res = dict(rep.get("systems") or {})          # a relaunch measures what is missing, system by system
     for name, fn, with_acc in systems:
+        if name in res:
+            continue
         t0 = time.time()
         entry = {}
         if with_acc:
@@ -251,13 +282,14 @@ def report_md(rep, gpu_hour):
                 name, "%.1f%%" % acc if acc is not None else "—",
                 "%.0f" % e["output_tokens_mean"] if "output_tokens_mean" in e else "—", e["p50_one_at_a_time_s"],
                 " / ".join("%.1f" % t["req_per_s"] for t in e["throughput"]), e["gpu_s_per_request"],
-                "%.3f" % c["gpu_s_per_solved"] if c else "—", "$%.4f" % c["usd_per_1000_solved"] if c else "—"))
+                fmt("%.3f", c and c["gpu_s_per_solved"]), fmt("$%.4f", c and c["usd_per_1000_solved"])))
         pooled8 = REPO / "runs" / "serve_pooled" / "measure.json"
         if pooled8.exists():
             m = json.loads(pooled8.read_text())["cost"].get("pooled pick")
             if m:
-                L.append("| pooled pick, 8 per model (measure.json, 2026-10-19) | %.1f%% | — | — | — | %.3f | %.3f | $%.4f |" % (
-                    m["val_exec_match"], m["gpu_s_per_request"], m["gpu_s_per_solved"], m["usd_per_1000_solved"]))
+                L.append("| pooled pick, 8 per model (measure.json, 2026-10-19) | %s | — | — | — | %.3f | %s | %s |" % (
+                    fmt("%.1f%%", m["val_exec_match"]), m["gpu_s_per_request"], fmt("%.3f", m["gpu_s_per_solved"]),
+                    fmt("$%.4f", m["usd_per_1000_solved"])))
     ask = rep.get("ask", {})
     if ask:
         L += ["", "## The asking turns (4B endpoint, %d val rows with recorded questions and replies)" % next(iter(ask.values()))["rows"], "",
@@ -269,10 +301,12 @@ def report_md(rep, gpu_hour):
         q = ask["question (forced ask:, one line)"]["gpu_s_per_request"]
         a = ask["answer after the reply (turn 2)"]["gpu_s_per_request"]
         pick4 = sy.get("4B 8 samples + verifier (pick)", {}).get("gpu_s_per_request")
-        s8 = sy.get("4B 8 samples, no verifier (the sample rule's first turn)", {}).get("gpu_s_per_request")
+        s8 = sy.get(S8, {}).get("gpu_s_per_request")
+        first = sy.get(FIRST_TURN, {}).get("gpu_s_per_request")
         if pick4 is not None and s8 is not None:
             comp = {"verifier-gated ask (4B, 20%)": composed(pick4, q, a, GATE_RATE),
-                    "sample rule round trip (4B, the deployed system)": composed(s8, q, a, RULE_ASKS["val"]),
+                    "sample rule round trip (4B, the deployed system)": composed(s8 if first is None else first, q, a,
+                                                                                 RULE_ASKS["val"]),
                     "always ask (4B)": composed(0.0, q, a, 1.0)}
             rep["composed"] = {}
             L += ["", "## Systems that ask, composed from the parts above", "",
@@ -285,6 +319,10 @@ def report_md(rep, gpu_hour):
                 rep["composed"][name] = c
                 L.append("| %s | %.3f | %.1f%% / %.1f%% | %.3f | $%.4f |" % (
                     name, g, RECORDED[name]["val"], RECORDED[name]["test"], c["gpu_s_per_solved"], c["usd_per_1000_solved"]))
+            if first is None:
+                L += ["", "The round trip's first turn is a greedy answer and 8 samples, sent together. This run timed the "
+                      "8 samples alone, so the round trip's figures leave the greedy call out and are too low. Run the "
+                      "`systems` stage again to time the two together."]
     asym = rep.get("asym")
     if asym:
         L += ["", "## Asymmetric sampling: k from the 4B + k9 from the 9B", "",
@@ -325,7 +363,7 @@ def main():
         rep.setdefault("memory_idle", M.gpu_mem())
         rep.setdefault("started", time.strftime("%Y-%m-%d %H:%M"))
         stages = args.stages.split(",")
-        if "systems" in stages and "systems" not in rep:
+        if "systems" in stages and systems_missing(rep):
             stage_systems(args, out, rep, e4, e9, val, score)
         if "ask" in stages and "ask" not in rep:
             stage_ask(args, out, rep, e4, val)

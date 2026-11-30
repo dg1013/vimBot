@@ -150,3 +150,86 @@ def test_composed_cost_and_cost_rows():
 def test_mean_by_groups_per_id_values():
     import breakdown as B
     assert B.mean_by({"a": 1.0, "b": 0.0, "c": 1.0}, {"a": "T1", "b": "T1", "c": "T2"}) == {"T1": (0.5, 2), "T2": (1.0, 1)}
+
+
+def test_cost_without_an_accuracy_keeps_the_timing_and_leaves_per_solved_blank():
+    tp = [{"concurrency": 1, "req_per_s": 0.5}, {"concurrency": 8, "req_per_s": 2.0}]
+    row = M.cost_row(tp, None, 0.30)
+    assert row["best_concurrency"] == 8 and row["gpu_s_per_request"] == 0.5
+    assert row["gpu_s_per_solved"] is None and row["usd_per_1000_solved"] is None and "note" in row
+    row = M.cost_row(tp, 50.0, 0.30)
+    assert row["val_exec_match"] == 50.0 and row["gpu_s_per_solved"] == 1.0
+    assert row["usd_per_1000_solved"] == round(1.0 * 1000 / 3600 * 0.30, 4)
+
+
+# ------------------------------- the follow-up report and its saved passes (2026-11-30)
+
+def _followup_rep(first=None):
+    import followups as F
+    thr = [{"req_per_s": 1.0, "concurrency": 1, "p50_s": 0.5}]
+
+    def system(gpu_s, **more):
+        return dict({"gpu_s_per_request": gpu_s, "p50_one_at_a_time_s": 0.5, "throughput": thr, "best_concurrency": 1}, **more)
+
+    def turn(gpu_s):
+        return {"rows": 3, "p50_one_at_a_time_s": 0.1, "p95_one_at_a_time_s": 0.2, "output_tokens_mean": 5,
+                "throughput": thr, "gpu_s_per_request": gpu_s}
+    systems = {"4B 8 samples + verifier (pick)": system(0.3, exec_match_val=50.0, output_tokens_mean=10), F.S8: system(0.2)}
+    if first is not None:
+        systems[F.FIRST_TURN] = system(first)
+    return {"systems": systems, "ask": {"question (forced ask:, one line)": turn(0.05),
+                                        "answer after the reply (turn 2)": turn(0.1)}}
+
+
+def test_the_round_trip_is_priced_with_its_greedy_call(tmp_path, monkeypatch):
+    """The deployed first turn is a greedy answer and 8 samples. The report priced the 8
+    samples alone and called it the deployed system."""
+    import followups as F
+    monkeypatch.setattr(F, "REPO", tmp_path)                       # no measure.json to read
+    rule = "| sample rule round trip (4B, the deployed system) | %.3f |"
+    alone = F.report_md(_followup_rep(), 0.30)
+    assert rule % (0.2 + F.RULE_ASKS["val"] * 0.15) in alone and "leave the greedy call out" in alone
+    together = F.report_md(_followup_rep(first=0.25), 0.30)
+    assert rule % (0.25 + F.RULE_ASKS["val"] * 0.15) in together and "leave the greedy call out" not in together
+
+
+def test_a_timing_only_measurement_renders_as_dashes(tmp_path, monkeypatch):
+    """measure.py leaves the per-solved figures empty when it has no accuracy; the report
+    formatted them as numbers and stopped with a TypeError."""
+    import json
+    import followups as F
+    import measure as M
+    (tmp_path / "runs" / "serve_pooled").mkdir(parents=True)
+    row = M.cost_row([{"concurrency": 8, "req_per_s": 2.0}], None, 0.30)
+    (tmp_path / "runs" / "serve_pooled" / "measure.json").write_text(json.dumps({"cost": {"pooled pick": row}}))
+    monkeypatch.setattr(F, "REPO", tmp_path)
+    md = F.report_md(_followup_rep(first=0.25), 0.30)
+    assert "| pooled pick, 8 per model (measure.json, 2026-10-19) | — | — | — | — | 0.500 | — | — |" in md
+    assert F.fmt("%.1f%%", None) == "—" and F.fmt("%.1f%%", 12.34) == "12.3%"
+
+
+def test_the_systems_stage_resumes_by_the_systems_still_missing():
+    """It saved after each system and was skipped as soon as any had been saved, so a run
+    stopped after the first of them reported that one as the whole stage."""
+    import followups as F
+    assert F.systems_missing({}) == list(F.SYSTEM_NAMES)
+    one = {"systems": {F.SYSTEM_NAMES[0]: {}}}
+    assert F.systems_missing(one) == list(F.SYSTEM_NAMES[1:])
+    before_the_joint_turn = {"systems": {n: {} for n in F.SYSTEM_NAMES if n != F.FIRST_TURN}}
+    assert F.systems_missing(before_the_joint_turn) == [F.FIRST_TURN]
+    assert F.systems_missing({"systems": {n: {} for n in F.SYSTEM_NAMES}}) == []
+    src = (HERE / "followups.py").read_text(encoding="utf-8")
+    assert 'if "systems" in stages and systems_missing(rep):' in src and "        if name in res:\n            continue\n" in src
+
+
+def test_a_saved_accuracy_pass_counts_only_when_it_is_the_whole_of_val():
+    """One saved, right answer beside a three-row val was re-scored as 33.3% and priced."""
+    import measure as M
+    val = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+    assert M.saved_pass_problem([{"id": "a"}, {"id": "b"}, {"id": "c"}], val) is None
+    assert M.saved_pass_problem([{"id": "a"}], val) == "1 of the 3 val rows, 0 ids that are not in val"
+    assert M.saved_pass_problem([{"id": "a"}, {"id": "a"}, {"id": "b"}], val) == "3 rows for 2 ids"
+    assert "1 ids that are not in val" in M.saved_pass_problem([{"id": "a"}, {"id": "b"}, {"id": "z"}], val)
+    src = (HERE / "measure.py").read_text(encoding="utf-8")
+    assert src.index("out.mkdir(parents=True, exist_ok=True)") < src.index("import endpoint as E")
+    assert 'staged.replace(out / "served_val.jsonl")' in src
