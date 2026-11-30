@@ -177,3 +177,75 @@ def test_cli_writes_the_exec_log_beside_the_scores(tmp_path):
     assert "exec_match  2/2" in p.stdout          # the log stays off stdout
     rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 2 and all(x["match"] for x in rows)
+
+
+def test_an_ex_error_never_matches_even_on_the_expected_buffer():
+    # The target is the unchanged text: a substitute that finds nothing errors
+    # (E486) and leaves exactly that, which must not score as a match.
+    case = {"id": "u", "category": "substitute", "instruction": "x", "mode": "ex",
+            "buffer_before": "hello\n", "gold_command": "s/hello/hello/",
+            "buffer_after": "hello\n"}
+    r = score([case], {"u": {"command": "s/zzz/q/"}})
+    e = r["per_case"]["u"]
+    assert (e["valid"], e["match"], e["error"]) == (False, False, "E486")
+
+
+def test_doing_nothing_does_not_solve_a_carriage_return_row():
+    case = {"id": "cr", "category": "whitespace", "instruction": "x", "mode": "ex",
+            "buffer_before": "one\r\ntwo\r\nthree\n", "gold_command": "%s/\\r//g",
+            "buffer_after": "one\ntwo\nthree\n"}
+    assert score([case])["n_match"] == 1                                   # the gold still does
+    for pred in ({"command": "%s/zzz/y/ge"}, {"command": "0", "mode": "keys"}, {"command": "s/zzz/q/"}):
+        assert score([case], {"cr": pred})["n_match"] == 0, pred
+
+
+# ------------------------------------------------- one verdict per id (2026-11-30)
+
+TWINS = [dict(CASES[0]), dict(CASES[1], id="a", gold_command="2d")]     # one id, one right and one wrong
+
+
+def test_a_repeated_case_id_is_refused_before_anything_runs():
+    """The totals counted rows and the verdicts were kept by id. Two rows under one id,
+    one right and one wrong, scored 1 of 2, and the log written from the same result
+    held the second row's failure twice: 0 of 2."""
+    import pytest
+    from evaluate import duplicate_ids
+    assert duplicate_ids(TWINS) == ["a"] and duplicate_ids(CASES) == []
+    assert duplicate_ids(TWINS + TWINS) == ["a"]                        # named once, however often it repeats
+    with pytest.raises(ValueError, match="1 case id on more than one row \\('a'\\)"):
+        score(TWINS)
+
+
+def test_cli_refuses_a_repeated_id_in_either_file(tmp_path):
+    cases, twins, log = tmp_path / "cases.jsonl", tmp_path / "twins.jsonl", tmp_path / "exec.jsonl"
+    cases.write_text("".join(json.dumps(c) + "\n" for c in CASES))
+    twins.write_text("".join(json.dumps(c) + "\n" for c in TWINS))
+    p = subprocess.run([sys.executable, str(EVALUATE), "--cases", str(twins), "--exec-log", str(log)],
+                       capture_output=True, text=True)
+    assert p.returncode == 1 and "1 id(s) on more than one row ('a')" in p.stderr and "nothing was scored" in p.stderr
+    assert not log.exists() and "exec_match" not in p.stdout
+    preds = tmp_path / "preds.jsonl"
+    preds.write_text("".join(json.dumps({"id": i, "command": c}) + "\n"
+                             for i, c in (("a", "%s/foo/bar/"), ("b", "1d"), ("a", "1d"))))
+    p = subprocess.run([sys.executable, str(EVALUATE), "--cases", str(cases), "--predictions", str(preds)],
+                       capture_output=True, text=True)
+    assert p.returncode == 1 and "answered more than once ('a')" in p.stderr and "exec_match" not in p.stdout
+
+
+def test_a_reader_stops_in_a_folder_that_is_part_way_through_being_replaced(tmp_path):
+    """Files published as a set leave a journal beside them until the last one is in
+    place. Read before that, one file of the new set sits beside another of the old."""
+    import pytest
+    from evaluate import UNFINISHED_SET, load_jsonl
+    cases = tmp_path / "test.jsonl"
+    cases.write_text("".join(json.dumps(c) + "\n" for c in CASES))
+    assert [c["id"] for c in load_jsonl(str(cases))] == ["a", "b"]
+    (tmp_path / UNFINISHED_SET).write_text('{"files": {}}')
+    with pytest.raises(SystemExit, match="part-way through being replaced"):
+        load_jsonl(str(cases))
+    with pytest.raises(SystemExit, match="part-way through being replaced"):
+        load_jsonl(cases)                                               # a Path reads the same
+    p = subprocess.run([sys.executable, str(EVALUATE), "--cases", str(cases)], capture_output=True, text=True)
+    assert p.returncode == 1 and "refresh_splits.py" in p.stderr and "exec_match" not in p.stdout
+    (tmp_path / UNFINISHED_SET).unlink()
+    assert len(load_jsonl(str(cases))) == 2

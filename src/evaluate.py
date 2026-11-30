@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -94,7 +95,21 @@ def vim_error_code(stderr: str | None, timed_out: bool = False) -> str:
     return m.group(0) if m else ""
 
 
+# The journal a set of files leaves beside itself from the first move into place to the
+# last, when the files only make sense together (the three split files, written by
+# scripts/fileset.py).
+UNFINISHED_SET = ".publish.json"
+
+
 def load_jsonl(path: str) -> list[dict]:
+    """The rows of a JSONL file. Stops if the file's folder is part-way through being
+    replaced as a set: read then, one file of the new set can sit beside another of the
+    old one, and a row that is moving from test to train is in both."""
+    journal = os.path.join(os.path.dirname(os.path.abspath(path)), UNFINISHED_SET)
+    if os.path.exists(journal):
+        sys.exit(f"{path}: the files in this folder are part-way through being replaced "
+                 f"({journal}). The tool that was writing them finishes the job when it is "
+                 "run again; for data/splits that is scripts/refresh_splits.py.")
     rows = []
     with open(path, "r", encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, 1):
@@ -106,6 +121,22 @@ def load_jsonl(path: str) -> list[dict]:
             except json.JSONDecodeError as exc:
                 sys.exit(f"{path}:{lineno}: bad JSON ({exc})")
     return rows
+
+
+def duplicate_ids(rows: list[dict]) -> list[str]:
+    """The ids more than one row carries, each once, in the order first repeated."""
+    seen: set = set()
+    twice: list[str] = []
+    for row in rows:
+        rid = row["id"]
+        if rid in seen and rid not in twice:
+            twice.append(rid)
+        seen.add(rid)
+    return twice
+
+
+def _named(ids: list[str], limit: int = 5) -> str:
+    return ", ".join(map(repr, ids[:limit])) + (" and %d more" % (len(ids) - limit) if len(ids) > limit else "")
 
 
 def score(cases: list[dict], preds: dict[str, dict] | None = None,
@@ -124,7 +155,18 @@ def score(cases: list[dict], preds: dict[str, dict] | None = None,
     carrying the verdicts AND what vim did (return code, error code, stderr,
     the buffer it produced), so a caller can persist the run rather than
     re-executing the split to recover it. See `write_exec_log`.
+
+    Case ids must be unique, and a repeated one raises ValueError before
+    anything runs. The totals count rows and the verdicts are kept by id, so
+    two rows sharing an id, one right and one wrong, scored 1 of 2 in the
+    totals while the per-case record, and the execution log written from it,
+    held the second row's verdict twice: 0 of 2.
     """
+    twice = duplicate_ids(cases)
+    if twice:
+        raise ValueError("%d case id%s on more than one row (%s): verdicts are kept by id, so the "
+                         "totals and the per-case record would disagree"
+                         % (len(twice), "" if len(twice) == 1 else "s", _named(twice)))
     n_valid = n_match = 0
     per_cat: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])  # n, valid, match
     failures: list[tuple[str, str | None, dict]] = []
@@ -150,6 +192,11 @@ def score(cases: list[dict], preds: dict[str, dict] | None = None,
             result["buffer_after"] is not None
             and _norm(result["buffer_after"]) == _norm(case["buffer_after"])
         )
+        # An ex command vim reported an error for never matches, even when the
+        # buffer it left happens to be the expected one: that is not what the
+        # command does for a user, and a reward loop would learn the error.
+        if mode == "ex" and not result["was_valid"]:
+            match = False
         # In keys mode `was_valid` is weak evidence; fold match into it for
         # reporting so the headline numbers stay honest.
         valid = bool(result["was_valid"] or match)
@@ -214,9 +261,18 @@ def main() -> None:
     args = ap.parse_args()
 
     cases = load_jsonl(args.cases)
+    twice = duplicate_ids(cases)
+    if twice:
+        sys.exit(f"{args.cases}: {len(twice)} id(s) on more than one row ({_named(twice)}). "
+                 "Verdicts are kept by id, so nothing was scored.")
     preds: dict[str, dict] | None = None
     if args.predictions:
-        preds = {p["id"]: p for p in load_jsonl(args.predictions)}
+        answers = load_jsonl(args.predictions)
+        twice = duplicate_ids(answers)
+        if twice:
+            sys.exit(f"{args.predictions}: {len(twice)} id(s) answered more than once ({_named(twice)}). "
+                     "Which answer to score is not stated, so nothing was scored.")
+        preds = {p["id"]: p for p in answers}
 
     r = score(cases, preds, timeout=args.timeout, vim_bin=args.vim)
     n, n_valid, n_match = r["n"], r["n_valid"], r["n_match"]
