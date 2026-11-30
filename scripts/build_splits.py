@@ -17,11 +17,19 @@ Test slice targets 300-500 cases balanced across category x tier, with at
 least 150 flagged needs_review for human verification. --smoke relaxes the
 size targets for pilot-scale corpora.
 
+The split files are published together, and only once the whole proposal has
+passed: a run that fails the coverage rule leaves the files as they were and
+writes what it would have published under `<outdir>/rejected/`. A folder that
+already holds split rows is replaced only with `--overwrite`, because a
+rebuild deals every row again and the verified test rows move with it;
+`refresh_splits.py` is how a frozen set changes.
+
 Usage:
-    python scripts/build_splits.py [--smoke]
+    python scripts/build_splits.py [--smoke] [--overwrite]
 """
 
 import argparse
+import json
 import random
 import re
 import sys
@@ -30,8 +38,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import fileset  # noqa: E402
 from generate_data import (  # noqa: E402
-    REPO, append_jsonl, instruction_token_hash, iter_jsonl, norm_buffer,
+    REPO, instruction_token_hash, iter_jsonl, norm_buffer,
     norm_instruction,
 )
 from pattern_features import case_bucket  # noqa: E402
@@ -191,7 +200,7 @@ def _group_keys(case: dict) -> list[tuple[str, str]]:
     """
     return [("source", case.get("source", "hand-authored")),
             ("bucket", case_bucket(case)),
-            ("category", case["category"])]
+            ("category", case.get("category", "misc"))]
 
 
 def coverage_gaps(cases: list[dict], splits: dict[str, list[int]],
@@ -426,7 +435,17 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=cfg["seed"])
     ap.add_argument("--smoke", action="store_true",
                     help="pilot-scale corpus: relax test-size targets")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="replace the split files already in --outdir")
     args = ap.parse_args()
+
+    outdir = Path(args.outdir)
+    held = {s: sum(1 for _ in iter_jsonl(outdir / f"{s}.jsonl")) for s in ("train", "val", "test")
+            if (outdir / f"{s}.jsonl").exists()}
+    if any(held.values()) and not args.overwrite:
+        sys.exit(f"{outdir} already holds split files ({held}). A rebuild deals every row again, so "
+                 "verified test rows move; refresh_splits.py is how a frozen set changes. Pass "
+                 "--overwrite to replace them, or --outdir for somewhere else.")
 
     cases = list(iter_jsonl(Path(args.cases)))
     if not cases:
@@ -471,16 +490,17 @@ def main() -> None:
         if not progressed:
             break
 
-    outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    # Everything is decided before anything is written: a proposal that fails
+    # the coverage rule must not have replaced the split files on its way out.
+    contents = {}
     for split, indices in splits.items():
-        path = outdir / f"{split}.jsonl"
-        path.write_text("", encoding="utf-8")
+        rows = []
         for i in sorted(indices, key=lambda i: cases[i]["id"]):
             row = dict(cases[i])
             if split == "test" and i in flagged:
                 row["needs_review"] = True
-            append_jsonl(path, row)
+            rows.append(json.dumps(row, ensure_ascii=False) + "\n")
+        contents[f"{split}.jsonl"] = "".join(rows)
 
     src_table, bkt_table, coverage_violations = coverage_report(cases, splits)
 
@@ -523,17 +543,26 @@ def main() -> None:
     if coverage_violations:
         report += ["", "## COVERAGE VIOLATIONS", ""]
         report += [f"- {v}" for v in coverage_violations]
-    (outdir / "report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
+    contents["report.md"] = "\n".join(report) + "\n"
+    if coverage_violations:
+        rejected = outdir / "rejected"
+        rejected.mkdir(parents=True, exist_ok=True)
+        for name, text in contents.items():
+            (rejected / name).write_text(text, encoding="utf-8")
+        for v in coverage_violations:
+            print(f"COVERAGE: {v}", file=sys.stderr)
+        sys.exit(f"refused, the split files are untouched: the proposal is in {rejected}/")
+    with fileset.locked(outdir):
+        did = fileset.recover(outdir)
+        if did:
+            print(did)
+        fileset.publish(outdir, contents)
 
     print(f"train {len(splits['train'])}  val {len(splits['val'])}  "
           f"test {len(splits['test'])} ({len(flagged)} flagged for review)")
     print(f"leakage checks: PASS  ->  {outdir}/report.md")
     for note in bal_notes:
         print(f"BALANCE: {note}", file=sys.stderr)
-    if coverage_violations:
-        for v in coverage_violations:
-            print(f"COVERAGE: {v}", file=sys.stderr)
-        sys.exit(1)
 
 
 if __name__ == "__main__":
