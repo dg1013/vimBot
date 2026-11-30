@@ -241,3 +241,15 @@ def test_original_trainer_is_untouched_by_this_feature():
     """The gate lives in the copy; the original must not know about it."""
     src = (REPO / "scripts" / "train_grpo.py").read_text(encoding="utf-8")
     assert "difficulty" not in src and "[gated]" not in src
+
+
+def test_checkpoint_checks_are_the_originals():
+    import inspect
+    for name in ("checkpoint_problem", "checkpoint_complete", "latest_checkpoint", "checkpoint_step"):
+        assert inspect.getsource(getattr(gated, name)) == inspect.getsource(getattr(train_grpo, name)), name
+
+
+def test_a_resume_trims_the_run_log_before_reloading_it():
+    src = (REPO / "scripts" / "train_grpo_gated.py").read_text(encoding="utf-8")
+    trim = src.index("trim_log(difficulty_log, checkpoint_step(resume_from))")
+    assert trim < src.index("n_obs = book.load(difficulty_log)")

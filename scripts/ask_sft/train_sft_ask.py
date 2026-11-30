@@ -158,6 +158,7 @@ import os
 import pathlib
 import platform
 import random
+import shutil
 import signal   # [cliff]
 import statistics
 import sys
@@ -352,6 +353,116 @@ def inference_mode(model):
             model.train()
 
 
+# A checkpoint keeps its copy of best/ two levels down: transformers resumes a
+# PEFT checkpoint by loading every folder DIRECTLY inside it that holds adapter
+# weights as a separate adapter, in place of the checkpoint's own.
+BEST_IN_CHECKPOINT = pathlib.Path("harness") / "best"
+
+
+def selected_step(adapter_dir):
+    """The step an adapter folder's selection.json names, or None."""
+    try:
+        return json.loads((pathlib.Path(adapter_dir) / "selection.json").read_text(
+            encoding="utf-8")).get("step")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def swap_in(staged, target):
+    """Put the fully written folder `staged` at `target`. A folder cannot be
+    renamed over a non-empty one, so the old copy is moved aside first and
+    removed last: a kill in between leaves `target` missing, never half
+    written, and a resume brings it back from its checkpoint."""
+    staged, target = pathlib.Path(staged), pathlib.Path(target)
+    old = target.with_name(target.name + ".old")
+    if old.exists():
+        shutil.rmtree(old)
+    if target.exists():
+        target.rename(old)
+    staged.rename(target)
+    if old.exists():
+        shutil.rmtree(old)
+
+
+def copy_in(source, target):
+    """A copy of the folder `source` at `target`, staged and swapped in whole."""
+    target = pathlib.Path(target)
+    staged = target.with_name(target.name + ".saving")
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, staged)
+    swap_in(staged, target)
+
+
+def limited(args):
+    """Is this a capped run: fewer train rows than the file holds, or a cap on the steps?"""
+    return bool(args.limit) or args.max_steps > 0
+
+
+def refuse_to_replace(out_dir, args):
+    """Stop a fresh start that would replace a run worth keeping, unless --overwrite
+    asks for it. A new run writes best/ at its first evaluation and final/ at its
+    end. That is right for a second try after a crash. It is wrong for a capped run
+    started in the folder of a finished run, or of a full one still under way."""
+    if args.overwrite or args.inspect or getattr(args, "resume", False):
+        return
+    out_dir = pathlib.Path(out_dir)
+    if (out_dir / "final" / "adapter_config.json").exists():
+        sys.exit("%s holds a finished run (final/). A new run would replace its adapters: "
+                 "give this one another --out-dir, or pass --overwrite." % out_dir)
+    if limited(args) and (out_dir / "train_config.json").exists():
+        try:
+            caps = json.loads((out_dir / "train_config.json").read_text(encoding="utf-8")).get("caps")
+        except (OSError, ValueError, AttributeError):
+            caps = None
+        if not caps or not (caps.get("limit") or caps.get("max_steps")):
+            sys.exit("%s holds a full run that has not finished (train_config.json). A capped "
+                     "run would replace its best/: give this one another --out-dir, or pass "
+                     "--overwrite." % out_dir)
+
+
+def read_history(path):
+    """The rows of an eval_history.jsonl. A run killed while appending leaves a last
+    line that is cut off: it was never a finished evaluation, and is left out. An
+    unparsable row anywhere else is damage, and stops the resume."""
+    path = pathlib.Path(path)
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
+    rows = []
+    for i, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+            row["step"], row["exec_match_pct"]
+        except (ValueError, KeyError, TypeError):
+            if i == len(lines) - 1:
+                print("eval history: the last line is cut off (a run stopped while writing "
+                      "it) and is left out", flush=True)
+                break
+            sys.exit("%s: line %d does not parse, and it is not the last line, so this is not "
+                     "a cut-off write. Repair or remove the file before resuming." % (path, i + 1))
+        rows.append(row)
+    return rows
+
+
+def chosen_adapter(out_dir, best_step):
+    """The adapter the final full-val pass evaluates: best/ when the
+    evaluations chose a step, final/ when none ran. The summary reports
+    `best_step` beside that pass's number, so best/ must hold that step's
+    weights; anything else stops the run here rather than report one step's
+    number for another step's weights."""
+    out_dir = pathlib.Path(out_dir)
+    if best_step is None:
+        return out_dir / "final"
+    saved = selected_step(out_dir / "best")
+    if saved != best_step:
+        sys.exit("best/ holds %s, but the evaluations chose step %s. final/ is saved; "
+                 "evaluate an adapter by hand with scripts/baseline.py --adapter"
+                 % ("no selection" if saved is None else "step %s" % saved, best_step))
+    return out_dir / "best"
+
+
 def _trainer_callback_base():
     from transformers import TrainerCallback
     return TrainerCallback
@@ -385,6 +496,16 @@ def make_callbacks(base):
                 self.run(model, state.global_step)
             return control
 
+        def on_save(self, args, state, control, **kwargs):
+            """Keep best/ as it stands inside the checkpoint just written, so a
+            resume from that checkpoint has the weights its evaluation history
+            names, even if a later evaluation replaced best/ before a kill."""
+            best_dir = self.out_dir / "best"
+            ckpt = pathlib.Path(args.output_dir) / ("checkpoint-%d" % state.global_step)
+            if best_dir.is_dir() and ckpt.is_dir():
+                copy_in(best_dir, ckpt / BEST_IN_CHECKPOINT)
+            return control
+
         def on_train_end(self, args, state, control, model=None, **kwargs):
             """The last window competes for best/ too: a run whose length is
             not a multiple of the cadence would otherwise end with steps that
@@ -405,35 +526,43 @@ def make_callbacks(base):
             (the file is rewritten without them); the best-so-far is the first
             row with the highest exec-match, the same tie rule `run` applies."""
             path = self.out_dir / "eval_history.jsonl"
-            rows = []
-            if path.exists():
-                with path.open(encoding="utf-8") as fh:
-                    rows = [json.loads(line) for line in fh if line.strip()]
-            rows = [r for r in rows if r["step"] <= upto_step]
-            with path.open("w", encoding="utf-8") as fh:
+            rows = [r for r in read_history(path) if r["step"] <= upto_step]
+            staged = path.with_name(path.name + ".partial")
+            with staged.open("w", encoding="utf-8") as fh:
                 for r in rows:
                     fh.write(json.dumps(r) + "\n")
+            staged.replace(path)                  # the old history stays until the new one is whole
             self.history = rows
             self.best, self.best_step = -1.0, None
             for r in rows:
                 if r["exec_match_pct"] > self.best:
                     self.best, self.best_step = r["exec_match_pct"], r["step"]
-            # best/ must be a row of this history. The eval at step N runs
-            # before checkpoint-N is written, so a kill in between leaves a
-            # best/ from a step the resumed run will train again; it is set
-            # aside (never deleted) and the retrained window re-selects.
+            # best/ must hold the weights of the step this history selects. The
+            # eval at step N runs before checkpoint-N is written, so a kill in
+            # between leaves a best/ from a step the resumed run will train
+            # again: it is set aside (never deleted), and the copy on_save kept
+            # inside the checkpoint goes back in its place.
             best_dir = self.out_dir / "best"
-            selection = best_dir / "selection.json"
-            if selection.exists():
-                saved_step = json.loads(selection.read_text(encoding="utf-8")).get("step")
-                if saved_step is not None and saved_step > upto_step:
-                    target = self.out_dir / ("best.orphaned-%s" % saved_step)
-                    if target.exists():
-                        target = self.out_dir / ("best.orphaned-%s.%s" % (
-                            saved_step, time.strftime("%Y%m%d-%H%M%S")))
-                    best_dir.rename(target)
-                    print("  [resume] best/ was from step %s, past checkpoint step %s: "
-                          "moved to %s" % (saved_step, upto_step, target.name), flush=True)
+            saved = selected_step(best_dir)
+            if best_dir.exists() and saved != self.best_step:
+                label = "unlabelled" if saved is None else saved
+                target = self.out_dir / ("best.orphaned-%s" % label)
+                if target.exists():
+                    target = self.out_dir / ("best.orphaned-%s.%s" % (
+                        label, time.strftime("%Y%m%d-%H%M%S")))
+                best_dir.rename(target)
+                print("  [resume] best/ was from step %s, not the selected step %s: "
+                      "moved to %s" % (saved, self.best_step, target.name), flush=True)
+            if self.best_step is not None and not best_dir.exists():
+                copy = self.out_dir / ("checkpoint-%d" % upto_step) / BEST_IN_CHECKPOINT
+                if selected_step(copy) == self.best_step:
+                    copy_in(copy, best_dir)
+                    print("  [resume] best/ for step %s put back from %s" % (
+                        self.best_step, copy.relative_to(self.out_dir)), flush=True)
+                else:
+                    print("  [resume] no saved weights for the selected step %s: unless a "
+                          "later evaluation beats %s%%, the final pick stops the run"
+                          % (self.best_step, self.best), flush=True)
             return rows
 
         def run(self, model, step):
@@ -474,14 +603,24 @@ def make_callbacks(base):
                                     "train/global_step": step})
             if better:
                 self.best, self.best_step = row["exec_match_pct"], step
-                model.save_pretrained(str(self.out_dir / "best"))
-                write_base_marker(self.out_dir / "best", self.load_in_4bit)
-                (self.out_dir / "best" / "selection.json").write_text(
-                    json.dumps({"step": step, "metric": "val exec_match_pct",
-                                "value": row["exec_match_pct"], "n": n,
-                                "subset_seed": SUBSET_SEED}, indent=1) + "\n",
-                    encoding="utf-8")
+                self.save_best(model, step, row["exec_match_pct"], n)
             return row
+
+        def save_best(self, model, step, value, n):
+            """best/ for `step`, written in full beside it and swapped in, with
+            its selection.json inside: a best/ folder always holds the weights
+            its selection.json names."""
+            staged = self.out_dir / "best.saving"
+            if staged.exists():
+                shutil.rmtree(staged)
+            model.save_pretrained(str(staged))
+            write_base_marker(staged, self.load_in_4bit)
+            (staged / "selection.json").write_text(
+                json.dumps({"step": step, "metric": "val exec_match_pct",
+                            "value": value, "n": n,
+                            "subset_seed": SUBSET_SEED}, indent=1) + "\n",
+                encoding="utf-8")
+            swap_in(staged, self.out_dir / "best")
 
     class WallClockGuard(base):
         """No run past ~12 h without sign-off.
@@ -627,6 +766,9 @@ def build_arg_parser():
     ap.add_argument("--wandb", action="store_true", help="log to W&B project vimBot")
     ap.add_argument("--limit", type=int, default=None, help="first N train rows (smoke)")
     ap.add_argument("--max-steps", type=int, default=-1, help="cap optimizer steps (smoke)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="start in a folder that holds a finished run, or (for a capped run) "
+                         "a full one still under way, and replace its adapters")
     ap.add_argument("--inspect", type=int, default=0, metavar="N",
                     help="print N rendered examples with the tokens that carry "
                          "loss, then exit without training")
@@ -666,20 +808,21 @@ def show_masked_batch(trainer, tok, n):
 def main() -> int:
     args = build_arg_parser().parse_args()
     reg = load_registry(args.model)
-    args.run_name = reg["name"] + "-sft"
+    args.run_name = reg["name"] + "-sft" + ("-smoke" if limited(args) else "")
     # [cliff] begin
     adapter = pathlib.Path(args.adapter) if args.adapter else None
     n_restored = None
     if adapter is not None:
         if not (adapter / "adapter_config.json").exists():
             sys.exit("no adapter at %s" % adapter)
-        args.run_name = reg["name"] + "-ask-sft"   # [ask]
+        args.run_name = reg["name"] + "-ask-sft" + ("-smoke" if limited(args) else "")   # [ask]
         if args.base_dtype == "auto":
             args.load_in_4bit = resolve_base_quant(adapter)
         else:
             args.load_in_4bit = args.base_dtype == "nf4"
     # [cliff] end
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else REPO / "runs" / args.run_name
+    refuse_to_replace(out_dir, args)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_cases = load_jsonl(args.train)
@@ -838,6 +981,7 @@ def main() -> int:
         "eval": {"every_steps": args.eval_every, "metric": "val exec_match_pct",
                  "max_new_tokens": args.max_new_tokens, "decoding": "greedy",
                  "sandbox_timeout_s": args.timeout},
+        "caps": {"limit": args.limit, "max_steps": args.max_steps if args.max_steps > 0 else None},
         "versions": stack_versions(),
         "run": {"date": datetime.date.today().isoformat(), "host": platform.node(),
                 "name": args.run_name, "wandb": wandb_state},
@@ -882,8 +1026,7 @@ def main() -> int:
     # Final number on the FULL val slice, with the best adapter loaded the way
     # baseline.py --adapter loads it, so this run's headline and the results
     # table cannot diverge.
-    best_dir = out_dir / "best"
-    adapter = best_dir if best_dir.exists() else out_dir / "final"
+    adapter = chosen_adapter(out_dir, evaluator.best_step)
     del trainer, model
     torch.cuda.empty_cache()
     summary = full_val_eval(

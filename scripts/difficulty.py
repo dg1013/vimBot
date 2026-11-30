@@ -53,8 +53,10 @@ pools are refreshed the not-yet-visited part of the current pass is kept.
 """
 import collections
 import json
+import os
 import pathlib
 import random
+import time
 
 SHELVES = ("cliff", "frontier", "known", "unprobed")
 DEFAULT_POOL = "last:2"
@@ -350,6 +352,36 @@ class ChunkPlanner:
         return {"sizes": self.sizes(), "passes": dict(self.passes),
                 "drawn": dict(self.drawn), "starved": self.starved,
                 "refreshes": self.refreshes}
+
+
+def trim_log(path, upto_step):
+    """Make a run's own log match its checkpoint at `upto_step` before a
+    resume reloads it. Rows stamped with a later step come from steps the
+    resumed run trains again, so they are moved to a file beside the log
+    (never deleted) and the log keeps the rest, in order. A row without a
+    step counts as step 0, as `DifficultyBook.load` reads it, and a row that
+    does not parse stays for `load` to count. Returns (kept, moved)."""
+    path = pathlib.Path(path)
+    keep, later = [], []
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            line = line.rstrip("\n") + "\n"
+            try:
+                step = int(json.loads(line).get("step") or 0)
+            except (ValueError, TypeError, AttributeError):
+                keep.append(line)
+                continue
+            (later if step > upto_step else keep).append(line)
+    if later:
+        aside = path.with_name("%s.after-%d.%s%s" % (
+            path.stem, upto_step, time.strftime("%Y%m%d-%H%M%S"), path.suffix))
+        aside.write_text("".join(later), encoding="utf-8")
+        staged = path.with_name(path.name + ".partial")
+        staged.write_text("".join(keep), encoding="utf-8")
+        os.replace(staged, path)
+    return len(keep), len(later)
 
 
 def merge_unprobed(shelves, policy="frontier"):

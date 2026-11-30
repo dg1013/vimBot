@@ -230,11 +230,12 @@ from evaluate import load_jsonl, score                       # noqa: E402
 from prompt import messages_for_case, parse_output           # noqa: E402
 from baseline import (base_quant_name, load_base, load_registry,   # noqa: E402
                       resolve_base_quant, wandb_mode, write_base_marker)
-from train_sft import (SUBSET_SEED, full_val_eval, inference_mode,   # noqa: E402
-                       make_callbacks, stack_versions, stratified_subset)
+from train_sft import (SUBSET_SEED, chosen_adapter, full_val_eval,   # noqa: E402
+                       inference_mode, limited, make_callbacks, refuse_to_replace,
+                       stack_versions, stratified_subset)
 from difficulty import (DEFAULT_ANCHOR_FRAC, DEFAULT_CLIFF_FRAC,     # noqa: E402  [gated]
                         DEFAULT_POOL, ChunkPlanner, DifficultyBook,
-                        merge_unprobed)
+                        merge_unprobed, trim_log)
 from discount import discount_rewards                            # noqa: E402  [discount]
 
 # The reward table. The states are ordered from "no answer" to "right
@@ -595,8 +596,9 @@ def build_arg_parser():
     ap.add_argument("--resume", action="store_true",
                     help="continue from the newest COMPLETE checkpoint-*/ under --out-dir "
                          "after an interruption; the harness's best-so-far is rebuilt from "
-                         "eval_history.jsonl (a best/ from a step past the checkpoint is set "
-                         "aside as best.orphaned-<step>/) and the step-0 evaluation is not "
+                         "eval_history.jsonl (a best/ from any other step is set aside as "
+                         "best.orphaned-<step>/ and the checkpoint's own copy of the "
+                         "selected step's best/ put back) and the step-0 evaluation is not "
                          "repeated. transformers restores --logging-steps and --save-every "
                          "from the checkpoint's own state, so pass the same values as the "
                          "first attempt")
@@ -606,6 +608,9 @@ def build_arg_parser():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--wandb", action="store_true", help="log to W&B project vimBot")
     ap.add_argument("--limit", type=int, default=None, help="first N train prompts (smoke)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="start in a folder that holds a finished run, or (for a capped run) "
+                         "a full one still under way, and replace its adapters")
     ap.add_argument("--inspect", type=int, default=0, metavar="N",
                     help="check N prompt renderings against baseline.py's, sample one "
                          "group, print states and rewards, then exit without training")
@@ -640,35 +645,10 @@ def build_arg_parser():
     return ap
 
 
-# transformers writes a checkpoint straight into checkpoint-<step>/ with no
-# staging directory: adapter first, optimizer and scheduler, RNG state, and
-# trainer_state.json LAST. A kill inside that write (the driver's watchdog,
-# or a reboot) leaves a directory the Trainer cannot resume from, so a
-# checkpoint only counts once its last file exists.
-CHECKPOINT_COMPLETE = ("trainer_state.json", "adapter_model.safetensors")
-
-
-def checkpoint_complete(path) -> bool:
-    return all((pathlib.Path(path) / name).exists() for name in CHECKPOINT_COMPLETE)
-
-
-def latest_checkpoint(out_dir):
-    """The newest COMPLETE `checkpoint-<step>/` under out_dir, or None. An
-    incomplete newer one is reported and skipped, never deleted."""
-    found = sorted((d for d in pathlib.Path(out_dir).glob("checkpoint-*")
-                    if d.is_dir() and d.name.split("-")[-1].isdigit()),
-                   key=lambda d: int(d.name.split("-")[-1]))
-    complete = [d for d in found if checkpoint_complete(d)]
-    for d in found:
-        if d not in complete:
-            print("ignoring incomplete %s (missing %s)" % (
-                d, ", ".join(n for n in CHECKPOINT_COMPLETE if not (d / n).exists())),
-                flush=True)
-    return complete[-1] if complete else None
-
-
-def checkpoint_step(path) -> int:
-    return int(pathlib.Path(path).name.split("-")[-1])
+# Which checkpoint a run may resume from is decided in one place, for every
+# trainer and for the shell drivers that choose between a resume and a fresh start.
+from checkpoints import (CHECKPOINT_COMPLETE, checkpoint_complete, checkpoint_problem,   # noqa: E402,F401
+                         checkpoint_step, latest_checkpoint, set_aside)
 
 
 def restore_adapter_weights(model, adapter_dir):
@@ -808,7 +788,7 @@ def inspect_wiring(model, tok, reg, cases, reward_fn, n, args):
 def main() -> int:
     args = build_arg_parser().parse_args()
     reg = load_registry(args.model)
-    args.run_name = args.run_name or reg["name"] + "-grpo"
+    args.run_name = args.run_name or reg["name"] + "-grpo" + ("-smoke" if limited(args) else "")
     adapter = pathlib.Path(args.adapter) if args.adapter else REPO / "runs" / (reg["name"] + "-sft") / "best"
     if not (adapter / "adapter_config.json").exists():
         sys.exit("no adapter at %s -- GRPO continues the SFT adapter (run train_sft.py first, "
@@ -828,19 +808,29 @@ def main() -> int:
     # [discount] end
     save_every = args.save_every or args.eval_every
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else REPO / "runs" / args.run_name
+    refuse_to_replace(out_dir, args)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in (STOP_FILE, PAUSED_MARKER):      # a new attempt starts clean
-        (out_dir / stale).unlink(missing_ok=True)
     resume_from = None
     if args.resume:
         resume_from = latest_checkpoint(out_dir)
         if resume_from is None:
-            sys.exit("--resume: no checkpoint-*/ under %s" % out_dir)
-    elif (out_dir / "eval_history.jsonl").exists() and not args.inspect:
-        # A fresh start into a used directory: keep the old curve readable
-        # but out of this run's history.
-        stale = out_dir / "eval_history.jsonl"
-        stale.rename(out_dir / ("eval_history.%s.jsonl" % time.strftime("%Y%m%d-%H%M%S")))
+            sys.exit("--resume: no complete checkpoint-*/ under %s" % out_dir)
+    elif not args.inspect:
+        # A fresh start into a used directory. What an earlier attempt left is
+        # kept, but out of this run's way: its curve out of this run's history,
+        # and its checkpoints where a later --resume cannot take them for ours.
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        if (out_dir / "eval_history.jsonl").exists():
+            (out_dir / "eval_history.jsonl").rename(out_dir / ("eval_history.%s.jsonl" % stamp))
+        moved = set_aside(out_dir, stamp)
+        if moved:
+            print("fresh start: %d checkpoint(s) of an earlier run moved to previous-%s/"
+                  % (moved, stamp), flush=True)
+    if not args.inspect:
+        # Only a run that is going to train takes the folder over. An inspection
+        # reads, and must not cancel a stop that someone has asked for.
+        for stale in (STOP_FILE, PAUSED_MARKER):
+            (out_dir / stale).unlink(missing_ok=True)
 
     train_cases = load_jsonl(args.train)
     val_cases = load_jsonl(args.val)
@@ -885,6 +875,13 @@ def main() -> int:
     difficulty_log = pathlib.Path(args.difficulty_log) if args.difficulty_log else out_dir / "difficulty_log.jsonl"
     if difficulty_log.exists():
         if resume_from is not None:
+            # Rows from steps after the checkpoint are trained again: without
+            # this they would be counted twice. An inspection only reads.
+            kept, moved = (0, 0) if args.inspect else \
+                trim_log(difficulty_log, checkpoint_step(resume_from))
+            if moved:
+                print("difficulty: %d rows of this run's log are from steps after %s, which "
+                      "are trained again: moved beside it" % (moved, resume_from.name), flush=True)
             n_obs = book.load(difficulty_log)
             print("difficulty: %d observations from this run's log %s" % (n_obs, difficulty_log), flush=True)
         elif not args.inspect:
@@ -1065,6 +1062,7 @@ def main() -> int:
                    "chunk_size": cfg.generation_batch_size // args.num_generations,
                    "initial_shelves": initial_shelves,
                    "sampler": "RepeatSampler" if args.no_gate else "GatedSampler"},
+        "caps": {"limit": args.limit, "max_steps": args.max_steps if args.max_steps > 0 else None},
         "versions": dict(stack_versions(), trl=__import__("trl").__version__),
         "run": {"date": datetime.date.today().isoformat(), "host": platform.node(),
                 "name": args.run_name, "wandb": wandb_state,
@@ -1111,8 +1109,7 @@ def main() -> int:
     print("saved final adapter to %s; training %.0f s, peak GPU memory %.1f GB"
           % (out_dir / "final", train_seconds, peak_gb))
 
-    best_dir = out_dir / "best"
-    chosen = best_dir if best_dir.exists() else out_dir / "final"
+    chosen = chosen_adapter(out_dir, evaluator.best_step)
     del trainer, model, base
     gc.collect()                       # drop reference cycles before the second base loads
     torch.cuda.empty_cache()

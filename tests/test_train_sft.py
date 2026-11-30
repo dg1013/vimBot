@@ -333,3 +333,196 @@ def test_guard_takes_an_evaluation_inside_its_window_out_of_the_pace(monkeypatch
     _steps(guard, harness, clock, state, to=855, s_per_step=14.4)
     assert capsys.readouterr().out == (
         "  [guard] 14.4 s/step over 791 steps + 16 evals -> 4.0 h projected\n")
+
+
+# ------------------------------------------- best/ through a resume (2026-11-30)
+
+class _Saver:
+    """Stands in for a PEFT model: save_pretrained writes one weights file, and can die
+    part-way through like a killed process."""
+
+    def __init__(self, weights, fail=False):
+        self.weights, self.fail = weights, fail
+
+    def save_pretrained(self, path):
+        Path(path).mkdir(parents=True, exist_ok=True)
+        (Path(path) / "adapter_model.safetensors").write_text(self.weights)
+        if self.fail:
+            raise OSError("killed mid-save")
+
+
+def _harness(out_dir):
+    HarnessEval, _ = train_sft.make_callbacks(object)
+    return HarnessEval(None, None, [], out_dir, 50, 192, 5.0)
+
+
+def _history(out_dir, rows):
+    with (out_dir / "eval_history.jsonl").open("w") as fh:
+        for step, pct in rows:
+            fh.write(json.dumps({"step": step, "exec_match_pct": pct}) + "\n")
+
+
+def _checkpoint(ev, out_dir, step):
+    """What the Trainer leaves at a save, then the harness's on_save."""
+    (out_dir / ("checkpoint-%d" % step)).mkdir()
+    (out_dir / ("checkpoint-%d" % step) / "adapter_model.safetensors").write_text("trained to %d" % step)
+    ev.on_save(SimpleNamespace(output_dir=str(out_dir)), SimpleNamespace(global_step=step), None)
+
+
+def _adapter_subdirs(ckpt):
+    """transformers' own test (Trainer._load_from_checkpoint, 5.x) for a checkpoint that
+    holds several adapters: a folder DIRECTLY inside it with adapter weights. Each one is
+    loaded as a second adapter, and the checkpoint's own weights are then skipped."""
+    return [d.name for d in ckpt.iterdir() if d.is_dir() and (
+        (d / "adapter_model.safetensors").is_file() or (d / "adapter_model.bin").is_file())]
+
+
+def test_the_final_pick_evaluates_best_only_for_the_step_it_reports(tmp_path):
+    assert train_sft.chosen_adapter(tmp_path, None) == tmp_path / "final"     # nothing evaluated
+    with pytest.raises(SystemExit, match="no selection"):
+        train_sft.chosen_adapter(tmp_path, 50)                                  # best/ missing
+    (tmp_path / "best").mkdir()
+    (tmp_path / "best" / "selection.json").write_text(json.dumps({"step": 100}))
+    with pytest.raises(SystemExit, match="step 100, but the evaluations chose step 50"):
+        train_sft.chosen_adapter(tmp_path, 50)                                  # another step's weights
+    assert train_sft.chosen_adapter(tmp_path, 100) == tmp_path / "best"
+
+
+def test_best_is_written_beside_and_swapped_in_whole(tmp_path):
+    ev = _harness(tmp_path)
+    ev.save_best(_Saver("w50"), 50, 46.0, 8)
+    ev.save_best(_Saver("w100"), 100, 47.0, 8)
+    assert (tmp_path / "best" / "adapter_model.safetensors").read_text() == "w100"
+    assert train_sft.selected_step(tmp_path / "best") == 100
+    assert json.loads((tmp_path / "best" / "selection.json").read_text())["value"] == 47.0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["best"]              # nothing staged is left
+    with pytest.raises(OSError):
+        ev.save_best(_Saver("w150", fail=True), 150, 48.0, 8)
+    # a save that dies part-way leaves the previous best/ whole: weights and selection agree
+    assert (tmp_path / "best" / "adapter_model.safetensors").read_text() == "w100"
+    assert train_sft.selected_step(tmp_path / "best") == 100
+
+
+def test_each_checkpoint_keeps_best_where_a_resume_does_not_load_it(tmp_path):
+    ev = _harness(tmp_path)
+    ev.save_best(_Saver("w50"), 50, 46.0, 8)
+    _checkpoint(ev, tmp_path, 100)
+    copy = tmp_path / "checkpoint-100" / train_sft.BEST_IN_CHECKPOINT
+    assert (copy / "adapter_model.safetensors").read_text() == "w50"
+    assert train_sft.selected_step(copy) == 50
+    assert _adapter_subdirs(tmp_path / "checkpoint-100") == []
+    ev.on_save(SimpleNamespace(output_dir=str(tmp_path)), SimpleNamespace(global_step=150), None)
+    assert not (tmp_path / "checkpoint-150").exists()                          # no checkpoint, no copy
+
+
+def test_resume_puts_back_the_selected_steps_weights_from_the_checkpoint(tmp_path, capsys):
+    """The kill the orphan rule exists for: step 100's evaluation replaced best/, then the
+    run died before checkpoint-100 was written. The resume from checkpoint-50 selects step
+    50 again; without the copy kept in the checkpoint, step 50's weights would be gone."""
+    ev = _harness(tmp_path)
+    ev.save_best(_Saver("w50"), 50, 46.0, 8)
+    _checkpoint(ev, tmp_path, 50)
+    ev.save_best(_Saver("w100"), 100, 47.0, 8)
+    _history(tmp_path, [(0, 45.2), (50, 46.0), (100, 47.0)])
+    again = _harness(tmp_path)
+    again.restore(50)
+    assert (again.best, again.best_step) == (46.0, 50)
+    assert (tmp_path / "best" / "adapter_model.safetensors").read_text() == "w50"
+    assert (tmp_path / "best.orphaned-100" / "adapter_model.safetensors").read_text() == "w100"
+    assert train_sft.chosen_adapter(tmp_path, again.best_step) == tmp_path / "best"
+    assert "best/ for step 50 put back from checkpoint-50/harness/best" in capsys.readouterr().out
+
+
+def test_resume_without_the_weights_says_so_and_the_final_pick_refuses(tmp_path, capsys):
+    ev = _harness(tmp_path)
+    ev.save_best(_Saver("w100"), 100, 47.0, 8)
+    _history(tmp_path, [(0, 45.2), (50, 46.0), (100, 47.0)])
+    ev.restore(50)                         # a checkpoint written before on_save kept a copy
+    assert not (tmp_path / "best").exists()
+    assert "no saved weights for the selected step 50" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        train_sft.chosen_adapter(tmp_path, ev.best_step)
+
+
+TRAINERS = ("scripts/train_sft.py", "scripts/cliff_sft/train_sft_cliff.py",
+            "scripts/ask_sft/train_sft_ask.py", "scripts/train_grpo.py",
+            "scripts/ask_grpo/train_grpo_ask.py", "scripts/train_grpo_gated.py",
+            "scripts/grpo_discount/train_grpo_discount.py",
+            "scripts/grpo_penalty/train_grpo_penalty.py", "scripts/qlora27b/train_27b.py")
+
+
+def test_every_trainer_picks_its_final_adapter_through_chosen_adapter():
+    for rel in TRAINERS:
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert "chosen_adapter(out_dir, " in src, rel
+        assert "best_dir.exists() else" not in src and '"best").exists() else' not in src, rel
+
+
+# ------------------------------- what a new run may replace (2026-11-30)
+
+def _args(**kw):
+    return SimpleNamespace(**dict(dict(limit=None, max_steps=-1, overwrite=False, inspect=0), **kw))
+
+
+def _finished(out_dir):
+    (out_dir / "final").mkdir(parents=True)
+    (out_dir / "final" / "adapter_config.json").write_text("{}")
+
+
+def test_a_new_run_does_not_replace_a_finished_one_unasked(tmp_path):
+    """A two-step smoke run in the default folder replaced the trained best/ at its
+    step-0 evaluation, and final/ when it ended."""
+    train_sft.refuse_to_replace(tmp_path, _args())                         # an empty folder: go ahead
+    _finished(tmp_path)
+    for args in (_args(), _args(limit=40), _args(max_steps=2)):
+        with pytest.raises(SystemExit, match=r"holds a finished run \(final/\)"):
+            train_sft.refuse_to_replace(tmp_path, args)
+    for args in (_args(overwrite=True), _args(inspect=1), _args(resume=True)):
+        train_sft.refuse_to_replace(tmp_path, args)
+
+
+def test_a_capped_run_does_not_start_in_a_full_runs_folder(tmp_path):
+    (tmp_path / "train_config.json").write_text(json.dumps({"caps": {"limit": None, "max_steps": None}}))
+    train_sft.refuse_to_replace(tmp_path, _args())                         # a second full try after a crash
+    with pytest.raises(SystemExit, match="holds a full run that has not finished"):
+        train_sft.refuse_to_replace(tmp_path, _args(limit=40))
+    (tmp_path / "train_config.json").write_text(json.dumps({"model": "recorded before caps were"}))
+    with pytest.raises(SystemExit, match="holds a full run that has not finished"):
+        train_sft.refuse_to_replace(tmp_path, _args(max_steps=2))
+    (tmp_path / "train_config.json").write_text(json.dumps({"caps": {"limit": 40, "max_steps": 2}}))
+    train_sft.refuse_to_replace(tmp_path, _args(max_steps=2))               # one smoke run after another
+    assert train_sft.limited(_args(limit=8)) and train_sft.limited(_args(max_steps=1)) and not train_sft.limited(_args())
+
+
+def test_every_trainer_guards_its_folder_and_names_a_capped_run_apart():
+    for rel in TRAINERS[:-1]:
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert "    refuse_to_replace(out_dir, args)\n    out_dir.mkdir(parents=True, exist_ok=True)\n" in src, rel
+        assert '("-smoke" if limited(args) else "")' in src and '"--overwrite"' in src, rel
+        assert '"caps": {"limit": args.limit, "max_steps": args.max_steps if args.max_steps > 0 else None},' in src, rel
+
+
+# ------------------------------- a history cut off mid-line (2026-11-30)
+
+def test_a_cut_off_last_line_does_not_stop_a_resume(tmp_path, capsys):
+    """Every line was parsed before the later steps were dropped, so a history whose
+    last write was cut short failed the resume from a good checkpoint."""
+    ev = _harness(tmp_path)
+    _history(tmp_path, [(0, 40.0), (50, 48.0), (100, 47.0)])
+    with (tmp_path / "eval_history.jsonl").open("a") as fh:
+        fh.write('{"step": 150, "exec_match_')
+    ev.restore(100)
+    assert [r["step"] for r in ev.history] == [0, 50, 100] and (ev.best, ev.best_step) == (48.0, 50)
+    assert "the last line is cut off" in capsys.readouterr().out
+    assert [json.loads(l)["step"] for l in (tmp_path / "eval_history.jsonl").read_text().splitlines()] == [0, 50, 100]
+    assert not (tmp_path / "eval_history.jsonl.partial").exists()
+
+
+def test_damage_inside_the_history_stops_the_resume_and_leaves_the_file(tmp_path):
+    (tmp_path / "eval_history.jsonl").write_text('{"step": 0, "exec_match_pct": 40.0}\n{"step": 5\n'
+                                                 '{"step": 100, "exec_match_pct": 47.0}\n')
+    before = (tmp_path / "eval_history.jsonl").read_bytes()
+    with pytest.raises(SystemExit, match="line 2 does not parse"):
+        _harness(tmp_path).restore(100)
+    assert (tmp_path / "eval_history.jsonl").read_bytes() == before
+    assert train_sft.read_history(tmp_path / "missing.jsonl") == []

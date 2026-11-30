@@ -17,19 +17,24 @@
 # from the rows on disk, so relaunching the same command continues after a
 # pause, crash or reboot. Pause: touch $RUN/STOP (the stage in flight
 # finishes its case or step, then the driver exits 3). Log: $RUN/status.txt.
-# LIMIT=N shrinks every stage to N rows and the SFT to 2 steps (smoke).
+# LIMIT=N shrinks every stage to N rows and the SFT to 2 steps (smoke). A smoke
+# launch defaults to its own RUN and OUT_ADAPTER (both end in -smoke), and a
+# finished adapter is skipped over only if this launch's recipe trained it.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
 MODEL=${MODEL:-qwen3.5-4b}
-RUN=${RUN:-runs/ask_sft_$(date +%F)}
+LIMIT=${LIMIT:-}
+# A smoke launch keeps its rows and its adapter apart from a full one. Sharing them made the
+# smoke's stages the full launch's "already done", the two-step adapter included.
+SMOKE=${LIMIT:+-smoke}
+RUN=${RUN:-runs/ask_sft_$(date +%F)$SMOKE}
 SERVED=${SERVED:-runs/$MODEL-grpo-gated/best}
 DIAG=${DIAG:-runs/clarify_2026-10-06}          # the run whose diag/val rows are reused
-OUT_ADAPTER=${OUT_ADAPTER:-runs/$MODEL-ask-sft}
+OUT_ADAPTER=${OUT_ADAPTER:-runs/$MODEL-ask-sft$SMOKE}
 K=${K:-3}
 SFT_ARGS=${SFT_ARGS:-"--epochs 2 --lr 2e-5 --eval-every 10"}
 BUILD_ARGS=${BUILD_ARGS:-}
-LIMIT=${LIMIT:-}
 RETRIES=${RETRIES:-3}
 RETRY_WAIT=${RETRY_WAIT:-60}
 mkdir -p "$RUN/sample"
@@ -59,6 +64,23 @@ stage() {
   if [ "$rc" -eq 3 ]; then log "[$name] PAUSED -- relaunch the same command to continue"; exit 3; fi
   if [ "$rc" -ne 0 ]; then log "[$name] FAILED rc=$rc -- see $logf"; exit "$rc"; fi
   log "[$name] done"
+}
+
+# same_recipe <adapter folder> <recipe>: may a finished adapter in that folder stand for this launch?
+# Only one trained by this recipe. An adapter trained by another one (a two-step smoke, an older
+# train file) stops the launch here, so it is never evaluated under this launch's name.
+same_recipe() {
+  local out=$1 recipe=$2
+  [ -e "$out/final/adapter_config.json" ] || return 0
+  if [ ! -f "$out/launch_recipe.txt" ]; then
+    log "[recipe] $out holds an adapter from before recipes were recorded: not checked"
+    return 0
+  fi
+  [ "$(cat "$out/launch_recipe.txt")" = "$recipe" ] && return 0
+  log "[recipe] $out holds an adapter trained by another recipe: name another folder for this launch, or remove that one"
+  log "    recorded: $(cat "$out/launch_recipe.txt")"
+  log "    this run: $recipe"
+  return 1
 }
 
 S="$RUN/sample"
@@ -95,10 +117,14 @@ stage build "" "$RUN/build.log" \
     --held-out "$RUN/heldout.jsonl" --dialogues "$RUN/dialogues.jsonl" \
     --greedy "$DIAG/diag/turn1_served.jsonl" --out "$RUN/train_set.jsonl" $BUILD_ARGS
 
+recipe="model=$MODEL from=$SERVED args=$SFT_ARGS ${smoke_sft[*]} train=$(sha256sum < "$RUN/train_set.jsonl" | cut -c1-16)"
+same_recipe "$OUT_ADAPTER" "$recipe" || exit 2
+had_adapter=0; [ -e "$OUT_ADAPTER/final/adapter_config.json" ] && had_adapter=1
 # shellcheck disable=SC2086  # SFT_ARGS is a flag list
 stage sft "$OUT_ADAPTER/final/adapter_config.json" "$RUN/sft.log" \
   py scripts/ask_sft/train_sft_ask.py --model "$MODEL" --adapter "$SERVED" \
     --train "$RUN/train_set.jsonl" --out-dir "$OUT_ADAPTER" $SFT_ARGS "${smoke_sft[@]}"
+[ "$had_adapter" -eq 1 ] || echo "$recipe" > "$OUT_ADAPTER/launch_recipe.txt"
 
 sets="$RUN/heldout.jsonl data/splits/val.jsonl"
 [ -n "$LIMIT" ] && sets="$RUN/heldout.jsonl"

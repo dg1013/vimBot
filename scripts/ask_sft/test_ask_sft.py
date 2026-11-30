@@ -54,7 +54,7 @@ def test_every_change_to_the_cliff_trainer_is_marked():
     orig = ORIGINAL.read_text(encoding="utf-8").splitlines()
     copy = _unmarked(COPY.read_text(encoding="utf-8"))
     replaced = {   # the cliff copy's lines the [ask] copy replaced: the whole diff
-        '        args.run_name = reg["name"] + "-sft-cliff"',
+        '        args.run_name = reg["name"] + "-sft-cliff" + ("-smoke" if limited(args) else "")',
         '        run_name=args.run_name, condition="sft-cliff" if adapter is not None else "sft", '
         'wandb_state=wandb_state,   # [cliff]',
         '        print("  (label it: --condition sft-cliff; then the next gated GRPO leg starts from "',
@@ -263,3 +263,35 @@ def test_thresholds_are_scored_exactly_and_picked_by_cost():
     assert A.pick([_o(0, 0.95, 0, 1), _o(1, 0.1, 1, 1)], 0.1, grid=(0.9, 0.8, 0.0)) == 0.9
     lines = A.sweep_lines(rows, [r["direct"] for r in rows], with_classes=True)
     assert lines[2].startswith("| greedy decoding") and lines[-1].startswith("| oracle | 2 (50.0%) | 100.0%")
+
+
+# ------------------------------- a smoke launch and the adapter it leaves (2026-11-30)
+
+def _same_recipe(tmp_path, body):
+    import re
+    import subprocess
+    src = (HERE / "launch.sh").read_text(encoding="utf-8")
+    fn = re.search(r"^same_recipe\(\) \{\n.*?^\}\n", src, re.S | re.M).group(0)
+    script = "cd %s\nlog() { echo \"$*\" >> log.txt; }\n%s\n%s" % (tmp_path, fn, body)
+    subprocess.run(["bash", "-c", script], check=True)
+
+
+def test_a_smoke_launch_keeps_its_own_folders_and_its_adapter_is_not_reused(tmp_path):
+    """LIMIT changed the training arguments and nothing else, so the smoke's two-step
+    adapter sat where the full launch looked, and the full launch skipped training."""
+    src = (HERE / "launch.sh").read_text(encoding="utf-8")
+    assert "SMOKE=${LIMIT:+-smoke}" in src and "$SMOKE}" in src
+    assert 'OUT_ADAPTER=${OUT_ADAPTER:-runs/$MODEL-ask-sft$SMOKE}' in src
+    assert src.index('same_recipe "$OUT_ADAPTER" "$recipe" || exit 2') < src.index('stage sft ')
+    out = tmp_path / "adapter"
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > none_rc')            # nothing trained yet
+    (out / "final").mkdir(parents=True)
+    (out / "final" / "adapter_config.json").write_text("{}")
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > unrecorded_rc')
+    (out / "launch_recipe.txt").write_text("smoke --max-steps 2\n")
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > other_rc\n'
+                           'same_recipe adapter "smoke --max-steps 2"; echo $? > same_rc')
+    got = [(tmp_path / n).read_text().strip() for n in ("none_rc", "unrecorded_rc", "other_rc", "same_rc")]
+    assert got == ["0", "0", "1", "0"]
+    said = (tmp_path / "log.txt").read_text()
+    assert "trained by another recipe" in said and "not checked" in said

@@ -250,25 +250,34 @@ def build_arg_parser():
     return ap
 
 
+def selected_row(history):
+    """The evaluation row HarnessEval selects: the first with the highest exec-match, or {}."""
+    best = {}
+    for row in history:
+        if not best or row["exec_match_pct"] > best["exec_match_pct"]:
+            best = row
+    return best
+
+
 def final_eval_only(rest):
-    """train_sft's own full_val_eval on the run's best/ adapter (final/ if none), in a fresh
-    process, so a failed final pass costs minutes instead of a retrained run. Writes the same
-    files the in-process pass would; the training summary is rebuilt from best/selection.json
-    and eval_history.jsonl."""
+    """train_sft's own full_val_eval on the run's best/ adapter (final/ if no evaluation ran),
+    in a fresh process, so a failed final pass costs minutes instead of a retrained run. Writes
+    the same files the in-process pass would; the training summary is rebuilt from
+    eval_history.jsonl, whose selected step best/ must hold (train_sft.chosen_adapter)."""
     from transformers import AutoTokenizer
     args = train_sft.build_arg_parser().parse_args(rest)
     reg = train_sft.load_registry(args.model)
     out_dir = pathlib.Path(args.out_dir)
-    adapter = out_dir / "best" if (out_dir / "best").exists() else out_dir / "final"
-    sel_path, hist_path = adapter / "selection.json", out_dir / "eval_history.jsonl"
-    sel = json.loads(sel_path.read_text(encoding="utf-8")) if sel_path.exists() else {}
+    hist_path = out_dir / "eval_history.jsonl"
     history = train_sft.load_jsonl(str(hist_path)) if hist_path.exists() else []
+    sel = selected_row(history)
+    adapter = train_sft.chosen_adapter(out_dir, sel.get("step"))
     tok = AutoTokenizer.from_pretrained(reg["hf_id"], revision=reg["revision"])
     summary = train_sft.full_val_eval(
         reg, tok, adapter, train_sft.load_jsonl(args.val), out_dir,
         load_in_4bit=args.load_in_4bit, max_new_tokens=args.max_new_tokens, timeout=args.timeout,
         val_path=args.val, run_name=reg["name"] + "-sft", condition="sft", wandb_state="off",
-        training={"best_step": sel.get("step"), "best_subset_exec_match_pct": sel.get("value"),
+        training={"best_step": sel.get("step"), "best_subset_exec_match_pct": sel.get("exec_match_pct"),
                   "eval_history": history, "final_pass": "separate process"},
         summary_name="sft_val.json")
     print("full val: %s%% exec-match" % summary["metrics"]["exec_match_pct"], flush=True)

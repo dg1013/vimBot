@@ -236,3 +236,35 @@ def test_prompt_set_keeps_held_out_rows_out_and_labels_replay():
     assert {r["note_class"] for r in rows if r["id"] not in ("r01", "r02")} == {"replay"}
     with pytest.raises(AssertionError):
         BP.build(diag_train, ["r01"], train, notes, 5, 0)
+
+
+# ------------------------------- a smoke launch and the adapter it leaves (2026-11-30)
+
+def _same_recipe(tmp_path, body):
+    import re
+    import subprocess
+    src = (HERE / "launch.sh").read_text(encoding="utf-8")
+    fn = re.search(r"^same_recipe\(\) \{\n.*?^\}\n", src, re.S | re.M).group(0)
+    script = "cd %s\nlog() { echo \"$*\" >> log.txt; }\n%s\n%s" % (tmp_path, fn, body)
+    subprocess.run(["bash", "-c", script], check=True)
+
+
+def test_a_smoke_launch_keeps_its_own_folders_and_its_adapter_is_not_reused(tmp_path):
+    """LIMIT changed the training arguments and nothing else, so the smoke's two-step
+    adapter sat where the full launch looked, and the full launch skipped training."""
+    src = (HERE / "launch.sh").read_text(encoding="utf-8")
+    assert "SMOKE=${LIMIT:+-smoke}" in src and "$SMOKE}" in src
+    assert 'OUT=${OUT:-runs/$MODEL-ask-grpo-c${COST}$SMOKE}' in src
+    assert src.index('same_recipe "$OUT" "$recipe" || exit 2') < src.index('stage grpo ')
+    out = tmp_path / "adapter"
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > none_rc')            # nothing trained yet
+    (out / "final").mkdir(parents=True)
+    (out / "final" / "adapter_config.json").write_text("{}")
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > unrecorded_rc')
+    (out / "launch_recipe.txt").write_text("smoke --max-steps 2\n")
+    _same_recipe(tmp_path, 'same_recipe adapter "full"; echo $? > other_rc\n'
+                           'same_recipe adapter "smoke --max-steps 2"; echo $? > same_rc')
+    got = [(tmp_path / n).read_text().strip() for n in ("none_rc", "unrecorded_rc", "other_rc", "same_rc")]
+    assert got == ["0", "0", "1", "0"]
+    said = (tmp_path / "log.txt").read_text()
+    assert "trained by another recipe" in said and "not checked" in said

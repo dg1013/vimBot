@@ -14,21 +14,27 @@
 # Stages are skipped when their output exists; GRPO resumes from its latest
 # checkpoint; pause with touch $RUN/STOP (between stages) or the GRPO run's
 # own STOP file in its out dir. Log: $RUN/status.txt. LIMIT=N: a smoke (16
-# prompts, 2 steps, an N-row eval of the held-out rows, no gates).
+# prompts, 2 steps, an N-row eval of the held-out rows, no gates). A smoke
+# launch defaults to its own RUN and OUT (both end in -smoke), and a finished
+# adapter is skipped over only if this launch's recipe trained it.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 
 MODEL=${MODEL:-qwen3.5-4b}
 COST=${COST:-0.2}
+LIMIT=${LIMIT:-}
+# A smoke launch keeps its rows and its adapter apart from a full one. Sharing them made the
+# smoke's stages the full launch's "already done", the two-step adapter included.
+SMOKE=${LIMIT:+-smoke}
 # one RUN per cost: the eval resumes from rows on disk, so two costs sharing
 # $RUN/eval would score the second cost on the first one's answers
-RUN=${RUN:-runs/ask_grpo_$(date +%F)_c${COST}}
+RUN=${RUN:-runs/ask_grpo_$(date +%F)_c${COST}$SMOKE}
 STAGE1_RUN=${STAGE1_RUN:-runs/ask_sft_2026-10-07}
 ADAPTER=${ADAPTER:-runs/$MODEL-ask-sft/final}
 DIAG=${DIAG:-runs/clarify_2026-10-06}
-OUT=${OUT:-runs/$MODEL-ask-grpo-c${COST}}
+OUT=${OUT:-runs/$MODEL-ask-grpo-c${COST}$SMOKE}
 GRPO_ARGS=${GRPO_ARGS:-"--epochs 2 --eval-every 25"}
-LIMIT=${LIMIT:-}
 RETRIES=${RETRIES:-3}
 RETRY_WAIT=${RETRY_WAIT:-60}
 mkdir -p "$RUN"
@@ -62,19 +68,40 @@ stage() {
   log "[$name] done"
 }
 
+# same_recipe <adapter folder> <recipe>: may a finished adapter in that folder stand for this launch?
+# Only one trained by this recipe. An adapter trained by another one (a two-step smoke, an older
+# train file) stops the launch here, so it is never evaluated under this launch's name.
+same_recipe() {
+  local out=$1 recipe=$2
+  [ -e "$out/final/adapter_config.json" ] || return 0
+  if [ ! -f "$out/launch_recipe.txt" ]; then
+    log "[recipe] $out holds an adapter from before recipes were recorded: not checked"
+    return 0
+  fi
+  [ "$(cat "$out/launch_recipe.txt")" = "$recipe" ] && return 0
+  log "[recipe] $out holds an adapter trained by another recipe: name another folder for this launch, or remove that one"
+  log "    recorded: $(cat "$out/launch_recipe.txt")"
+  log "    this run: $recipe"
+  return 1
+}
+
 [ -e "$ADAPTER/adapter_config.json" ] || { log "no stage-1 adapter at $ADAPTER"; exit 2; }
 
 stage prompts "$RUN/rl_prompts.jsonl" "$RUN/prompts.log" \
   py scripts/ask_grpo/build_prompts.py --stage1-run "$STAGE1_RUN" --out "$RUN/rl_prompts.jsonl"
 tail -n 1 "$RUN/prompts.log" | sed 's/^/    /' | tee -a "$RUN/status.txt"
 
-resume=(); ls -d "$OUT"/checkpoint-* > /dev/null 2>&1 && resume=(--resume)
+recipe="model=$MODEL from=$ADAPTER cost=$COST args=$GRPO_ARGS ${smoke[*]} train=$(sha256sum < "$RUN/rl_prompts.jsonl" | cut -c1-16)"
+same_recipe "$OUT" "$recipe" || exit 2
+had_adapter=0; [ -e "$OUT/final/adapter_config.json" ] && had_adapter=1
+resume=(); python3 "$CKPT" latest "$OUT" > /dev/null 2>&1 && resume=(--resume)
 # shellcheck disable=SC2086  # GRPO_ARGS is a flag list
 stage grpo "$OUT/final/adapter_config.json" "$RUN/grpo.log" \
   py scripts/ask_grpo/train_grpo_ask.py --model "$MODEL" --adapter "$ADAPTER" \
     --train "$RUN/rl_prompts.jsonl" --out-dir "$OUT" --run-name "$(basename "$OUT")" \
     --ask-cost "$COST" --bank-verdicts "$DIAG/diag/verdicts_served.jsonl" \
     --bank-dialogues "$STAGE1_RUN/dialogues.jsonl" $GRPO_ARGS "${resume[@]}" "${smoke[@]}"
+[ "$had_adapter" -eq 1 ] || echo "$recipe" > "$OUT/launch_recipe.txt"
 
 sets="$STAGE1_RUN/heldout.jsonl data/splits/val.jsonl"
 [ -n "$LIMIT" ] && sets="$STAGE1_RUN/heldout.jsonl"
