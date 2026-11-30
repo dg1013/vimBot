@@ -27,6 +27,7 @@ BASE=${BASE:-runs/serve/qwen3.5-27b-text}
 ADAPTER=${ADAPTER:-runs/qwen3.5-27b-sft-distill/best}
 mkdir -p "$OUT"
 export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
 
 up() {   # seconds
   local t=0
@@ -41,7 +42,8 @@ up() {   # seconds
 case "${1:-start}" in
   start)
     if [ "$EAGER" = 1 ]; then graphs=(--enforce-eager); else graphs=(--cudagraph-capture-sizes $CG); fi
-    setsid conda run --no-capture-output -n vimBot vllm serve "$BASE" \
+    mark=$(pid_mark)
+    VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve "$BASE" \
       --served-model-name qwen3.5-27b-base --quantization bitsandbytes --dtype bfloat16 --max-model-len 2048 \
       --gpu-memory-utilization "$U27" --max-num-seqs "$SEQS" --max-num-batched-tokens "$MNBT" \
       --kv-cache-memory-bytes "$KV" "${graphs[@]}" --port "$PORT" --host 127.0.0.1 \
@@ -49,17 +51,12 @@ case "${1:-start}" in
       --enable-lora --max-lora-rank 16 --max-loras 1 \
       --lora-modules served27b="$ADAPTER" \
       >> "$OUT/vllm_27b.log" 2>&1 &
-    echo $! > "$OUT/vllm_27b.pid"
+    pid_save $! "$OUT/vllm_27b.pid" "$mark"
     up 900 || { echo "the 27B endpoint did not come up (see $OUT/vllm_27b.log)"; exit 1; }
     echo "27B up: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
   stop)
-    if [ -f "$OUT/vllm_27b.pid" ]; then
-      kill -- -"$(cat "$OUT/vllm_27b.pid")" 2>/dev/null || kill "$(cat "$OUT/vllm_27b.pid")" 2>/dev/null
-      sleep 10
-      kill -9 -- -"$(cat "$OUT/vllm_27b.pid")" 2>/dev/null
-      rm -f "$OUT/vllm_27b.pid"
-    fi
+    pid_stop "$OUT/vllm_27b.pid" 10
     sleep 5; echo "stopped: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
 esac

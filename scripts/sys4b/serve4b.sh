@@ -24,6 +24,7 @@ CG4B=${CG4B:-"1 2 4 8 16 32"}
 MAXLEN4B=${MAXLEN4B:-2400}
 PY=$HOME/miniconda3/envs/vimBot/bin/python
 mkdir -p "$OUT"
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
 export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
 case "$WHICH" in
   served) PORT=8011 ;;
@@ -53,28 +54,25 @@ case "${1:-start}" in
             --max-num-batched-tokens "$MNBT4B" --kv-cache-memory-bytes "$KV4B" --cudagraph-capture-sizes $CG4B
             --port "$PORT" --host 127.0.0.1 --generation-config vllm --seed 0)
     if [ "$WHICH" = served ]; then
-      setsid conda run --no-capture-output -n vimBot vllm serve runs/serve/qwen3.5-4b-served \
+      mark=$(pid_mark)
+      VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve runs/serve/qwen3.5-4b-served \
         --served-model-name qwen3.5-4b-served "${common[@]}" --logprobs-mode processed_logits \
         --enable-lora --max-lora-rank 16 --max-loras 1 --lora-modules verifier=runs/reranker_2026-10-16/verifier-4b/best \
         >> "$LOG" 2>&1 &
     else
       read -r HF REV <<< "$(registry)"
       if [ -z "${REV:-}" ]; then echo "no qwen3.5-4b in the registry"; exit 1; fi
-      setsid conda run --no-capture-output -n vimBot vllm serve "$HF" --revision "$REV" --tokenizer-revision "$REV" \
+      mark=$(pid_mark)
+      VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve "$HF" --revision "$REV" --tokenizer-revision "$REV" \
         --served-model-name qwen3.5-4b-base --language-model-only "${common[@]}" \
         >> "$LOG" 2>&1 &
     fi
-    echo $! > "$PID"
+    pid_save $! "$PID" "$mark"
     up 900 || { echo "the $WHICH 4B endpoint did not come up (see $LOG)"; exit 1; }
     echo "$WHICH 4B up: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
   stop)
-    if [ -f "$PID" ]; then
-      kill -- -"$(cat "$PID")" 2>/dev/null || kill "$(cat "$PID")" 2>/dev/null
-      sleep 10
-      kill -9 -- -"$(cat "$PID")" 2>/dev/null
-      rm -f "$PID"
-    fi
+    pid_stop "$PID" 10
     sleep 5; echo "stopped $WHICH: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
   *) echo "serve4b.sh start|stop served|base"; exit 2 ;;

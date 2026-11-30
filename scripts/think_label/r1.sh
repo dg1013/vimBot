@@ -31,6 +31,7 @@ MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
 # R0's: FlashInfer's sampler needs nvcc; stats every 5 s for the paging guard; the cache holds the weights
 export PYTHONUNBUFFERED=1 VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_LOG_STATS_INTERVAL=5 HF_HUB_OFFLINE=1
 mkdir -p "$RUN"
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
 exec > >(tee -a "$RUN/driver.log") 2>&1
 has() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
 status() { echo "$(date -Is) $*" | tee -a "$RUN/status.txt"; }
@@ -55,9 +56,7 @@ wait_idle() {   # 12 checks 10 s apart (scripts/kd27b/run.sh's rule)
 
 stop_server() {   # scripts/engine27b/run.sh's
   if [ -f "$RUN/vllm.pid" ]; then
-    kill -- -"$(cat "$RUN/vllm.pid")" 2>/dev/null || kill "$(cat "$RUN/vllm.pid")" 2>/dev/null
-    sleep 15; kill -9 -- -"$(cat "$RUN/vllm.pid")" 2>/dev/null
-    rm -f "$RUN/vllm.pid"
+    pid_stop "$RUN/vllm.pid" 15
     status "server stopped"
   fi
 }
@@ -68,8 +67,9 @@ start_server() {   # <attempt>: 0 once /v1/models answers, 1 if the server exits
   local a=$1 t0 args
   mapfile -t args < <($PY $SERVE serve-args --run "$RUN" --attempt "$a" --port "$PORT")
   t0=$(date +%s)
-  setsid conda run --no-capture-output -n vimBot vllm serve "${args[@]}" >> "$RUN/vllm_$a.log" 2>&1 &
-  echo $! > "$RUN/vllm.pid"
+  mark=$(pid_mark)
+  VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve "${args[@]}" >> "$RUN/vllm_$a.log" 2>&1 &
+  pid_save $! "$RUN/vllm.pid" "$mark"
   status "server attempt $a: vllm serve ${args[*]}"
   while ! curl -s "http://127.0.0.1:$PORT/v1/models" > /dev/null 2>&1; do
     sleep 10

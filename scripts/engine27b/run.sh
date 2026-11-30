@@ -25,6 +25,7 @@ STAGES="A B C D1 D8"
 # serve.sh's reason (FlashInfer's sampler needs nvcc); stats every 5 s for the gate; the cache holds the weights
 export PYTHONUNBUFFERED=1 VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_LOG_STATS_INTERVAL=5 HF_HUB_OFFLINE=1
 mkdir -p "$RUN"
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
 exec > >(tee -a "$RUN/driver.log") 2>&1
 status() { echo "$(date -Is) $*" | tee -a "$RUN/status.txt"; }
 card() { nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | head -1 | tr -d ' '; }
@@ -52,8 +53,9 @@ start_server() {   # <attempt>: 0 once /v1/models answers, 1 if the server exits
   local a=$1 t0 args
   mapfile -t args < <($PY $PROBE serve-args --attempt "$a" --port "$PORT")
   t0=$(date +%s)
-  setsid conda run --no-capture-output -n vimBot vllm serve "${args[@]}" > "$RUN/vllm_$a.log" 2>&1 &
-  echo $! > "$RUN/vllm.pid"
+  mark=$(pid_mark)
+  VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve "${args[@]}" > "$RUN/vllm_$a.log" 2>&1 &
+  pid_save $! "$RUN/vllm.pid" "$mark"
   status "attempt $a: vllm serve ${args[*]}"
   while ! curl -s "http://127.0.0.1:$PORT/v1/models" > /dev/null 2>&1; do
     sleep 10
@@ -73,11 +75,7 @@ start_server() {   # <attempt>: 0 once /v1/models answers, 1 if the server exits
 }
 
 stop_server() {
-  if [ -f "$RUN/vllm.pid" ]; then
-    kill -- -"$(cat "$RUN/vllm.pid")" 2>/dev/null || kill "$(cat "$RUN/vllm.pid")" 2>/dev/null
-    sleep 15; kill -9 -- -"$(cat "$RUN/vllm.pid")" 2>/dev/null
-    rm -f "$RUN/vllm.pid"
-  fi
+  pid_stop "$RUN/vllm.pid" 15
   sleep 5
 }
 
