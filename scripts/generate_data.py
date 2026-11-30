@@ -33,20 +33,29 @@ Validation stages, each a reject_reason in data/quarantine.jsonl:
                        (instruction-token-hash, command) already kept
 
 Keepers append to data/generated_cases.jsonl in the dataset schema plus additive
-fields: tier, template_id, paraphrase_group, domain, teacher. Rejects keep
-the executed buffer (buffer_executed) — preference-pair negatives for a later round.
+fields: tier, template_id, paraphrase_group, domain, teacher. buffer_after is
+the executed buffer exactly as vim wrote it; normalization applies only when
+buffers are compared. Rejects keep the executed buffer (buffer_executed) —
+preference-pair negatives for a later round. All of one candidate's rows go out in a
+single write, so an interrupted run never keeps part of a candidate.
 
 Resumable: on start the script rebuilds per-cell id counters, the dedup
-index, and the set of already-processed candidate ids from the output files,
-so re-running with the same candidate files is a no-op.
+index, and the ids of the candidates already kept or quarantined, so
+re-running with the same candidate files is a no-op. A candidate's id covers
+everything that decides its outcome (the target and cursor included), so a
+corrected candidate is processed afresh; --retry-quarantined retries earlier
+rejects under their own ids too.
 
 Usage:
     python scripts/generate_data.py --candidates data/candidates/*.jsonl
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -61,8 +70,9 @@ from executor import _KEYMAP, run_vim  # noqa: E402
 from settings import load_settings  # noqa: E402
 from scope import ex_fragments_from_keys, screen_dangerous  # noqa: E402
 
-# Sourced from configs/settings.toml at import, so a settings change applies
-# without editing code.
+# The defaults, from configs/settings.toml at import. main() passes the
+# --settings file's own section on, so a custom file governs validation and
+# the recorded teacher alike.
 _GEN = load_settings()["generate"]
 
 TEACHER = _GEN["teacher"]
@@ -88,17 +98,57 @@ def instruction_token_hash(text: str) -> str:
     return hashlib.sha1(" ".join(tokens).encode()).hexdigest()[:16]
 
 
+def _well_formed(cand) -> bool:
+    """A record whose id can be built from its fields."""
+    ins = cand.get("instructions") if isinstance(cand, dict) else None
+    return isinstance(ins, list) and all(isinstance(i, str) for i in ins)
+
+
 def candidate_id(cand: dict) -> str:
-    """Stable content id used for resumability."""
+    """Stable content id used for resumability: everything that decides the
+    outcome, the cursor and the claimed buffer included, so a corrected
+    candidate is a new one. A record that is not well formed gets an id from
+    its raw content and reaches the parse check like any other reject."""
+    if not _well_formed(cand):
+        raw = json.dumps(cand, ensure_ascii=False, sort_keys=True)
+        return "raw-" + hashlib.sha1(raw.encode()).hexdigest()[:12]
     payload = json.dumps(
         [
             cand.get("category"), cand.get("tier"), cand.get("mode"),
-            cand.get("buffer_before"), cand.get("command"),
-            sorted(cand.get("instructions") or []),
+            cand.get("buffer_before"), [1, 1] if cand.get("cursor") is None else cand["cursor"],
+            cand.get("command"), cand.get("buffer_after"),
+            sorted(cand["instructions"]),
         ],
         ensure_ascii=False,
     )
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+
+def legacy_candidate_id(cand: dict) -> str | None:
+    """The id before 2026-11-30, without the cursor and the claimed buffer.
+    Rows kept until then name their source by it, so it still marks those
+    candidates as done."""
+    if not _well_formed(cand):
+        return None
+    payload = json.dumps(
+        [
+            cand.get("category"), cand.get("tier"), cand.get("mode"),
+            cand.get("buffer_before"), cand.get("command"),
+            sorted(cand["instructions"]),
+        ],
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+
+def id_of(cand: dict) -> str:
+    """The candidate's own `candidate_id` when it states one, else its content id."""
+    explicit = cand.get("candidate_id")
+    return explicit if isinstance(explicit, str) and explicit else candidate_id(cand)
+
+
+CANDIDATE_FIELDS = ("category", "tier", "mode", "buffer_before", "cursor",
+                    "command", "buffer_after", "instructions", "domain")
 
 
 # ---------------------------------------------------------- scope screens (ex)
@@ -252,12 +302,10 @@ REQUIRED_FIELDS = {
     "command": str, "buffer_after": str, "instructions": list,
 }
 
-MAX_BUFFER_LINES = _GEN["max_buffer_lines"]
-MAX_COMMAND_LEN = _GEN["max_command_len"]
-
-
-def parse_candidate(cand: dict, categories: dict) -> str | None:
-    """Return a parse-violation description, or None."""
+def parse_candidate(cand: dict, categories: dict, gen: dict | None = None) -> str | None:
+    """Return a parse-violation description, or None. `gen` is the settings
+    file's [generate] section (default: configs/settings.toml's)."""
+    gen = gen or _GEN
     for field, typ in REQUIRED_FIELDS.items():
         if field not in cand:
             return f"missing field {field!r}"
@@ -273,11 +321,11 @@ def parse_candidate(cand: dict, categories: dict) -> str | None:
         return "multi-line command"
     if not cand["command"].strip():
         return "empty command"
-    if len(cand["command"]) > MAX_COMMAND_LEN:
+    if len(cand["command"]) > gen["max_command_len"]:
         return "command too long"
     if not cand["buffer_before"].strip("\n"):
         return "empty buffer_before"
-    if len(cand["buffer_before"].split("\n")) > MAX_BUFFER_LINES:
+    if len(cand["buffer_before"].split("\n")) > gen["max_buffer_lines"]:
         return "buffer_before too long"
     if not cand["instructions"] or not all(
             isinstance(i, str) and i.strip() for i in cand["instructions"]
@@ -300,13 +348,28 @@ class Corpus:
         self.near: set[tuple[str, str]] = set()
         self.next_seq: dict[tuple[str, str], int] = defaultdict(lambda: 1)
         self.kept_per_cell: dict[tuple[str, str], int] = defaultdict(int)
-        self.processed: set[str] = set()
+        self.kept: set[str] = set()        # candidates with cases in the output
+        self.rejected: set[str] = set()    # candidates in the quarantine
+
+    @property
+    def processed(self) -> set[str]:
+        return self.kept | self.rejected
+
+    def done(self, cand: dict, cid: str, retry_quarantined: bool = False) -> bool:
+        """Already ingested: kept under its id, or under the id kept rows were
+        named by before 2026-11-30; or rejected under its id, unless earlier
+        rejects are being retried."""
+        if cid in self.kept:
+            return True
+        if not cand.get("candidate_id") and legacy_candidate_id(cand) in self.kept:
+            return True
+        return cid in self.rejected and not retry_quarantined
 
     def load_existing(self, out_path: Path, quarantine_path: Path) -> None:
         for row in iter_jsonl(out_path):
             self.register_case(row)
             if "source_candidate" in row:
-                self.processed.add(row["source_candidate"])
+                self.kept.add(row["source_candidate"])
             tid = row.get("template_id", "")
             m = re.match(r"^(.+)-(T\d)-(\d+)$", tid)
             if m:
@@ -315,7 +378,11 @@ class Corpus:
                 self.next_seq[cell] = max(self.next_seq[cell], seq + 1)
         for row in iter_jsonl(quarantine_path):
             if "candidate_id" in row:
-                self.processed.add(row["candidate_id"])
+                self.rejected.add(row["candidate_id"])
+            # a reject keeps the candidate's fields, so its id under the
+            # current formula is known too: an unchanged candidate is still
+            # done, and a corrected one is not
+            self.rejected.add(candidate_id({k: row.get(k) for k in CANDIDATE_FIELDS}))
 
     def register_case(self, row: dict) -> None:
         self.exact.add(
@@ -355,6 +422,62 @@ def append_jsonl(path: Path, obj: dict) -> None:
         fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
+def _batch_journal(path: Path) -> Path:
+    return path.with_name(path.name + ".batch")
+
+
+def recover_append(path: Path) -> bool:
+    """Redo an append that was cut short. The journal holds the batch and the length
+    the file had before it, so the file is cut back to that length and the batch is
+    written again, whole. Returns True if there was one to redo."""
+    journal = _batch_journal(path)
+    if not journal.exists():
+        return False
+    try:
+        rec = json.loads(journal.read_text(encoding="utf-8"))
+        offset, data = int(rec["offset"]), rec["data"].encode("utf-8")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        journal.unlink()        # the journal is replaced into place whole, so this is not one of ours
+        return False
+    with open(path, "ab"):      # the file may never have been created
+        pass
+    with open(path, "r+b") as fh:
+        fh.truncate(offset)
+        fh.seek(offset)
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    journal.unlink()
+    return True
+
+
+def append_rows(path: Path, rows: list[dict]) -> None:
+    """All of one candidate's rows, or none of them. A resume skips a candidate
+    with any row kept, so a batch that reached the file only in part would lose
+    the rest of the candidate for good, and a row cut in the middle is not JSONL.
+    The batch is therefore journaled first: `recover_append` finishes it on the
+    next run if this write does not."""
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recover_append(path)
+    journal = _batch_journal(path)
+    staged = journal.with_name(journal.name + ".tmp")
+    with open(staged, "w", encoding="utf-8") as fh:
+        json.dump({"offset": path.stat().st_size if path.exists() else 0, "data": data}, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(staged, journal)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        view = memoryview(data.encode("utf-8"))
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    journal.unlink()
+
+
 def process_candidate(
         cand: dict,
         corpus: Corpus,
@@ -363,25 +486,25 @@ def process_candidate(
         quarantine_path: Path,
         timeout: float,
         vim_bin: str,
+        gen: dict | None = None,
 ) -> tuple[int, str | None]:
-    """Validate one candidate scenario. Returns (n_kept, reject_reason)."""
-    cid = cand.get("candidate_id") or candidate_id(cand)
+    """Validate one candidate scenario. Returns (n_kept, reject_reason).
+    `gen` is the settings file's [generate] section (default: the shipped one)."""
+    gen = gen or _GEN
+    cid = id_of(cand)
 
     def reject(reason: str, detail: str, executed: str | None = None) -> tuple[int, str]:
-        corpus.processed.add(cid)
-        append_jsonl(quarantine_path, {
+        corpus.rejected.add(cid)
+        append_rows(quarantine_path, [{
             "candidate_id": cid,
             "reject_reason": reason,
             "detail": detail,
             "buffer_executed": executed,
-            **{k: cand.get(k) for k in (
-                "category", "tier", "mode", "buffer_before", "cursor",
-                "command", "buffer_after", "instructions", "domain",
-            )},
-        })
+            **{k: cand.get(k) for k in CANDIDATE_FIELDS},
+        }])
         return 0, reason
 
-    why = parse_candidate(cand, categories)
+    why = parse_candidate(cand, categories, gen)
     if why:
         return reject("parse", why)
 
@@ -417,13 +540,15 @@ def process_candidate(
     if norm_buffer(executed) == norm_buffer(cand["buffer_before"]):
         return reject("noop", "buffer unchanged", executed)
 
-    # canonical buffer_after: executed content, single trailing newline stripped
-    canonical_after = "\n".join(norm_buffer(executed))
-
-    fresh = [
-        ins for ins in cand["instructions"]
-        if not corpus.is_dup(ins, cand["buffer_before"], command)
-    ]
+    # Each paraphrase is checked against the corpus AND the ones of this
+    # candidate already accepted: two that differ only in case are one case.
+    fresh, seen = [], set()
+    for ins in cand["instructions"]:
+        keys = {("exact", norm_instruction(ins)), ("near", instruction_token_hash(ins))}
+        if corpus.is_dup(ins, cand["buffer_before"], command) or keys & seen:
+            continue
+        fresh.append(ins)
+        seen |= keys
     if not fresh:
         return reject("dup", "all instruction paraphrases duplicate kept cases")
 
@@ -432,7 +557,7 @@ def process_candidate(
     corpus.next_seq[cell] = seq + 1
     template_id = f"{cand['category']}-{cand['tier']}-{seq:03d}"
 
-    kept = 0
+    rows = []
     for idx, instruction in enumerate(fresh):
         row = {
             "id": f"{template_id}{chr(ord('a') + idx)}",
@@ -442,12 +567,12 @@ def process_candidate(
             "mode": mode,
             "buffer_before": cand["buffer_before"],
             "gold_command": command,
-            "buffer_after": canonical_after,
+            "buffer_after": executed,             # as vim wrote it: a final empty line is content
             "cursor": list(cursor),
             "template_id": template_id,
             "paraphrase_group": template_id,
             "domain": cand.get("domain", "unknown"),
-            "teacher": TEACHER,
+            "teacher": gen["teacher"],
             "source_candidate": cid,
         }
         # provenance passthrough for imported corpora (additive schema fields)
@@ -455,12 +580,12 @@ def process_candidate(
                     "source_regex", "source_license", "source_theme"):
             if key in cand:
                 row[key] = cand[key]
-        append_jsonl(out_path, row)
+        rows.append(row)
+    append_rows(out_path, rows)
+    for row in rows:                      # cell counter counts cases
         corpus.register_case(row)
-        kept += 1
-    # cell counter counts cases; register_case incremented per case already
-    corpus.processed.add(cid)
-    return kept, None
+    corpus.kept.add(cid)
+    return len(rows), None
 
 
 # ----------------------------------------------------------------------- main
@@ -468,6 +593,28 @@ def process_candidate(
 def load_taxonomy(path: Path) -> dict:
     with path.open(encoding="utf-8") as fh:
         return yaml.safe_load(fh)
+
+
+@contextlib.contextmanager
+def single_writer(*paths: Path):
+    """One generator per file it writes: the output and the reject file. Case ids come
+    from a count each process keeps in memory, so two processes started on one output
+    handed out the same ids. And a batch is finished by its place in the file
+    (`recover_append`), so two writers of one file would cut into each other's rows."""
+    with contextlib.ExitStack() as held:
+        seen = set()
+        for path in map(Path, paths):
+            if path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = held.enter_context(open(path.with_name(path.name + ".lock"), "w"))
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                sys.exit(f"another generator is writing {path}: a file takes one writer at a time "
+                         "(two would hand out the same case ids, or cut into each other's rows)")
+        yield
 
 
 def main() -> None:
@@ -488,28 +635,44 @@ def main() -> None:
     ap.add_argument("--quarantine", default=str(REPO / "data" / "quarantine.jsonl"))
     ap.add_argument("--timeout", type=float, default=_cfg["executor"]["timeout"])
     ap.add_argument("--vim", default=_cfg["executor"]["vim_bin"])
+    ap.add_argument("--retry-quarantined", action="store_true",
+                    help="process candidates the quarantine already holds under the same id")
     args = ap.parse_args()
+    gen = _cfg["generate"]
 
     taxonomy = load_taxonomy(Path(args.taxonomy))
     categories = taxonomy["categories"]
     out_path, quarantine_path = Path(args.out), Path(args.quarantine)
+    with single_writer(out_path, quarantine_path):
+        ingest(args, gen, categories, out_path, quarantine_path)
+
+
+def ingest(args, gen, categories, out_path: Path, quarantine_path: Path) -> None:
+    """Everything a run does once the output file is this process's alone."""
+    for path in (out_path, quarantine_path):
+        if recover_append(path):
+            print(f"finished a write to {path} that an earlier run was stopped in")
 
     corpus = Corpus()
     corpus.load_existing(out_path, quarantine_path)
 
     n_candidates = n_skipped = n_kept_cases = n_rejected = 0
     reject_counts: dict[str, int] = defaultdict(int)
+    attempted: set[str] = set()        # once per run, retries or not
 
     for cand_file in args.candidates:
         for cand in iter_jsonl(Path(cand_file)):
             n_candidates += 1
-            cid = cand.get("candidate_id") or candidate_id(cand)
-            if cid in corpus.processed:
+            if not isinstance(cand, dict):     # a JSON line that is no object: a parse reject
+                cand = {"raw": cand}
+            cid = id_of(cand)
+            if cid in attempted or corpus.done(cand, cid, args.retry_quarantined):
                 n_skipped += 1
                 continue
+            attempted.add(cid)
             kept, reason = process_candidate(
                 cand, corpus, categories, out_path, quarantine_path,
-                args.timeout, args.vim,
+                args.timeout, args.vim, gen,
             )
             if reason:
                 n_rejected += 1

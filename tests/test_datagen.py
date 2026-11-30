@@ -191,7 +191,7 @@ def test_good_candidate_kept_with_paraphrase_expansion(tmp_path):
     assert [r["id"] for r in rows] == ["substitute-T1-001a", "substitute-T1-001b"]
     for r in rows:
         assert r["template_id"] == r["paraphrase_group"] == "substitute-T1-001"
-        assert r["buffer_after"] == "the dog sat\na dog too"
+        assert r["buffer_after"] == "the dog sat\na dog too\n"     # as vim wrote it
         assert r["teacher"]
 
 
@@ -281,6 +281,94 @@ def test_resumability_skips_processed_and_advances_seq(tmp_path):
     assert reason2 is None
     rows = read_jsonl(out)
     assert rows[-1]["id"] == "substitute-T1-002a"
+
+
+def test_a_buffer_ending_in_an_empty_line_is_kept_as_vim_wrote_it(tmp_path):
+    """Stripping one newline for storage turned `line\\n\\n` into `line\\n`, and the evaluator,
+    which strips one more, then refused the generator's own gold command."""
+    import evaluate
+    cand = make_candidate(category="line-ops", buffer_before="line\nother\n", command="2s/.*//",
+                          buffer_after="line\n\n", instructions=["empty the second line"])
+    kept, reason, out, _, _ = run_one(tmp_path, cand)
+    assert (kept, reason) == (1, None)
+    row = read_jsonl(out)[0]
+    assert row["buffer_after"] == "line\n\n"
+    assert evaluate.score([row])["n_match"] == 1
+
+
+def test_a_corrected_candidate_is_processed_again_and_retries_are_explicit(tmp_path):
+    wrong = make_candidate(buffer_after="wrong claim")
+    _, reason, out, quar, _ = run_one(tmp_path, wrong)
+    assert reason == "mismatch"
+    corpus = Corpus()
+    corpus.load_existing(out, quar)
+    assert corpus.done(wrong, candidate_id(wrong))                       # unchanged: done
+    assert not corpus.done(wrong, candidate_id(wrong), retry_quarantined=True)
+    fixed = make_candidate()                                              # the target corrected
+    assert not corpus.done(fixed, candidate_id(fixed))
+    kept, reason = process_candidate(fixed, corpus, _categories(), out, quar, timeout=5.0, vim_bin="vim")
+    assert (kept, reason) == (2, None)
+    moved = make_candidate(cursor=[2, 1])                                 # the cursor is part of it too
+    assert candidate_id(moved) != candidate_id(fixed)
+
+
+def test_rows_kept_under_the_old_id_still_mark_their_candidate_done(tmp_path):
+    from generate_data import legacy_candidate_id
+    cand = make_candidate()
+    out = tmp_path / "cases.jsonl"
+    out.write_text(json.dumps({"id": "substitute-T1-001a", "category": "substitute", "tier": "T1",
+                               "instruction": cand["instructions"][0], "buffer_before": cand["buffer_before"],
+                               "gold_command": cand["command"], "template_id": "substitute-T1-001",
+                               "source_candidate": legacy_candidate_id(cand)}) + "\n")
+    corpus = Corpus()
+    corpus.load_existing(out, tmp_path / "quarantine.jsonl")
+    assert corpus.done(cand, candidate_id(cand))
+
+
+def test_the_selected_settings_govern_validation_and_the_recorded_teacher(tmp_path):
+    from generate_data import _GEN
+    gen = dict(_GEN, max_command_len=1, teacher="a-custom-teacher")
+    corpus, out, quar = Corpus(), tmp_path / "cases.jsonl", tmp_path / "quarantine.jsonl"
+    kept, reason = process_candidate(make_candidate(), corpus, _categories(), out, quar,
+                                     timeout=5.0, vim_bin="vim", gen=gen)
+    assert (kept, reason) == (0, "parse") and read_jsonl(quar)[0]["detail"] == "command too long"
+    kept, reason = process_candidate(make_candidate(), Corpus(), _categories(), out, quar,
+                                     timeout=5.0, vim_bin="vim", gen=dict(gen, max_command_len=200))
+    assert reason is None and {r["teacher"] for r in read_jsonl(out)} == {"a-custom-teacher"}
+
+
+def test_paraphrases_differing_only_in_case_are_one_case(tmp_path):
+    cand = make_candidate(instructions=["Replace every cat with dog", "replace EVERY cat with DOG",
+                                        "dog with every cat, replace"])              # same words: a near-dup
+    kept, reason, out, _, _ = run_one(tmp_path, cand)
+    assert (kept, reason) == (1, None) and len(read_jsonl(out)) == 1
+
+
+def test_a_candidates_rows_go_out_in_one_write(tmp_path, monkeypatch):
+    import generate_data
+    calls = []
+    real = generate_data.append_rows
+    monkeypatch.setattr(generate_data, "append_rows", lambda path, rows: (calls.append(len(rows)), real(path, rows)))
+    kept, reason, out, _, _ = run_one(tmp_path, make_candidate())
+    assert kept == 2 and calls == [2] and len(read_jsonl(out)) == 2
+
+
+def test_malformed_records_are_quarantined_not_fatal(tmp_path, monkeypatch):
+    import generate_data
+    cats = _categories()
+    taxonomy = tmp_path / "taxonomy.yaml"
+    taxonomy.write_text(json.dumps({"categories": cats}))                  # JSON is YAML
+    cands = tmp_path / "cands.jsonl"
+    cands.write_text("\n".join([json.dumps([1, 2]),
+                                json.dumps(make_candidate(instructions=["fine", None])),
+                                json.dumps(make_candidate())]) + "\n")
+    assert candidate_id(make_candidate(instructions=["fine", None])).startswith("raw-")
+    out, quar = tmp_path / "cases.jsonl", tmp_path / "quarantine.jsonl"
+    monkeypatch.setattr(sys, "argv", ["generate_data.py", "--candidates", str(cands), "--taxonomy", str(taxonomy),
+                                      "--out", str(out), "--quarantine", str(quar)])
+    generate_data.main()
+    assert [r["reject_reason"] for r in read_jsonl(quar)] == ["parse", "parse"]
+    assert len(read_jsonl(out)) == 2
 
 
 # --------------------------------------------------------------------- splits
@@ -639,3 +727,87 @@ def test_the_tier_heuristic_miscounts_blockwise_notation():
     assert guess_tier("keys", "<C-v>jjd") == "T3"        # taxonomy calls this T1
     assert guess_tier("keys", "<C-v>jjIx<Esc>") == "T3"  # taxonomy calls this T1
     assert guess_tier("keys", "Vjd") == "T1"             # charwise is fine
+
+
+# ---------------- a write cut short, two writers, an empty cursor (2026-11-30)
+
+def test_a_batch_cut_short_is_finished_whole_on_the_next_run(tmp_path, monkeypatch):
+    """The append loop went on after a short write. A disk error after the first row left
+    one of two rows in the file, and the restart took the whole candidate for done."""
+    import generate_data
+    out = tmp_path / "cases.jsonl"
+    generate_data.append_rows(out, [{"id": "a"}])
+    real, calls = generate_data.os.write, []
+
+    def short(fd, data):
+        calls.append(len(data))
+        if len(calls) == 1:
+            return real(fd, bytes(data[:len(data) // 2]))      # half the batch reaches the file
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(generate_data.os, "write", short)
+    with pytest.raises(OSError):
+        generate_data.append_rows(out, [{"id": "b", "n": 1}, {"id": "c", "n": 2}])
+    monkeypatch.setattr(generate_data.os, "write", real)
+    assert out.read_text().count("\n") < 3                     # a row is missing, or cut in the middle
+    assert generate_data.recover_append(out) is True and generate_data.recover_append(out) is False
+    assert [r["id"] for r in read_jsonl(out)] == ["a", "b", "c"]
+    assert not list(tmp_path.glob("cases.jsonl.batch*"))
+
+
+def test_the_next_write_finishes_a_cut_off_batch_before_its_own(tmp_path):
+    import generate_data
+    out = tmp_path / "cases.jsonl"
+    out.write_text('{"id": "a"}\n{"id": "b", "n"')              # what a kill mid-row leaves
+    (tmp_path / "cases.jsonl.batch").write_text(json.dumps({"offset": 12, "data": '{"id": "b", "n": 1}\n{"id": "c"}\n'}))
+    generate_data.append_rows(out, [{"id": "d"}])
+    assert [r["id"] for r in read_jsonl(out)] == ["a", "b", "c", "d"]
+
+
+def test_a_second_generator_on_the_same_output_stops(tmp_path, monkeypatch):
+    """Each process counted its own case ids, so two started on one file wrote four rows
+    under two ids."""
+    import generate_data
+    taxonomy = tmp_path / "taxonomy.yaml"           # one category is all a candidate needs; a clone has no data/
+    taxonomy.write_text(json.dumps({"categories": {"substitute": {"quotas": {"T1": 1}}}}))
+    cands = tmp_path / "cands.jsonl"
+    cands.write_text(json.dumps(make_candidate()) + "\n")
+    out, quar = tmp_path / "cases.jsonl", tmp_path / "quarantine.jsonl"
+    monkeypatch.setattr(sys, "argv", ["generate_data.py", "--candidates", str(cands), "--taxonomy", str(taxonomy),
+                                      "--out", str(out), "--quarantine", str(quar)])
+    with generate_data.single_writer(out):
+        with pytest.raises(SystemExit, match="another generator is writing"):
+            generate_data.main()
+        assert not out.exists()
+    generate_data.main()                                        # the first one is done: now it runs
+    assert len(read_jsonl(out)) == 2
+
+
+def test_an_empty_cursor_is_not_the_default_one():
+    """Every falsy cursor hashed as [1, 1]. A candidate quarantined for `cursor: []` and
+    then corrected by dropping the field kept its id, and was skipped as already rejected."""
+    base = make_candidate()
+    base.pop("cursor", None)
+    assert candidate_id(dict(base, cursor=[])) != candidate_id(base)
+    assert candidate_id(dict(base, cursor=None)) == candidate_id(base) == candidate_id(dict(base, cursor=[1, 1]))
+
+
+def test_two_generators_cannot_share_a_reject_file(tmp_path, monkeypatch):
+    """A batch is finished by its place in the file, so a second writer of the same
+    reject file would be cut back by the first one's recovery. The default reject file
+    is one path for every run, whatever --out is."""
+    import generate_data
+    taxonomy = tmp_path / "taxonomy.yaml"           # one category is all a candidate needs; a clone has no data/
+    taxonomy.write_text(json.dumps({"categories": {"substitute": {"quotas": {"T1": 1}}}}))
+    cands = tmp_path / "cands.jsonl"
+    cands.write_text(json.dumps(make_candidate()) + "\n")
+    quar = tmp_path / "quarantine.jsonl"
+    monkeypatch.setattr(sys, "argv", ["generate_data.py", "--candidates", str(cands), "--taxonomy", str(taxonomy),
+                                      "--out", str(tmp_path / "second.jsonl"), "--quarantine", str(quar)])
+    with generate_data.single_writer(tmp_path / "first.jsonl", quar):
+        with pytest.raises(SystemExit, match="another generator is writing .*quarantine.jsonl"):
+            generate_data.main()
+        assert not (tmp_path / "second.jsonl").exists()
+    generate_data.main()
+    assert len(read_jsonl(tmp_path / "second.jsonl")) == 2
+    with generate_data.single_writer(quar, quar):                      # one file named twice is still one lock
+        pass
