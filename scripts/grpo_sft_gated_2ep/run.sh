@@ -33,6 +33,7 @@
 # Never edit this file while it runs: bash reads it as it goes.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 RUN=runs/grpo_sft_gated_2ep_2026-11-24
 STEPS=${STEPS:-"check stack x42 x7"}
 MODEL=qwen3.5-4b
@@ -81,12 +82,8 @@ src_of() { echo "runs/qwen3.5-4b-sft-gated-s$1"; }
 arm_of() { echo "runs/qwen3.5-4b-sft-gated-2ep-s$1"; }
 trap 'touch "$RUN/PAUSE"; status "signal received: taken as a pause request"' TERM INT
 
-has_checkpoint() {   # <folder>: a COMPLETE checkpoint-<step>/, the trainer's own test (trainer_state.json is written last)
-  local d
-  for d in "$1"/checkpoint-*/; do
-    if [ -f "$d/trainer_state.json" ] && [ -f "$d/adapter_model.safetensors" ]; then return 0; fi
-  done
-  return 1
+has_checkpoint() {   # <folder>: holds a checkpoint the trainer will resume from; the trainer's own test, from the same code
+  python3 "$CKPT" latest "$1" > /dev/null 2>&1
 }
 
 wait_idle() {   # 12 looks 10 s apart with the card free; a pause request ends the wait
@@ -149,7 +146,7 @@ seed_state() {   # <seed> <dst>: a finished round's resume state, copied and che
   local s=$1 dst=$2 src tmp f
   src=$(src_of "$s")
   if [ -d "$dst" ]; then return 0; fi
-  if [ ! -f "$src/checkpoint-$RESUME_STEP/trainer_state.json" ] || [ ! -f "$src/grpo_val.json" ]; then
+  if ! python3 "$CKPT" problem "$src/checkpoint-$RESUME_STEP" > /dev/null 2>&1 || [ ! -f "$src/grpo_val.json" ]; then
     status "x$s: $src has no finished round with a complete checkpoint-$RESUME_STEP"; return 1
   fi
   tmp=$dst.copying

@@ -9,6 +9,19 @@ import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+CKPT = REPO / "scripts" / "checkpoints.py"       # what the driver asks whether a checkpoint can be resumed from
+
+
+def safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
+def sh_checkpoint(path):
+    """Shell lines that write a checkpoint the trainers accept."""
+    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
+            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
 LOCAL = (REPO / "data" / "splits" / "train.jsonl").exists()
 local_only = pytest.mark.skipif(not LOCAL, reason="the splits are local-only")
 
@@ -66,7 +79,7 @@ def test_the_driver_never_uses_a_bare_wait():
 def harness(tmp_path, *names):
     """The named functions of run.sh, with the card and the clock stubbed."""
     fns = "\n".join(function(n).replace("sleep 60", "sleep 0.05") for n in names)
-    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
+    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "CKPT=%s" % CKPT, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
                       "PAUSED_RC=3", "MODEL=m", "PY=true", "status() { echo \"$*\" >> status.txt; }",
                       "wait_idle() { :; }", "arm_of() { echo arm; }", "pct() { echo 50; }", fns])
 
@@ -81,6 +94,7 @@ def test_pause_reaches_the_stop_file_and_the_stage_ends_with_its_rc(tmp_path):
 def test_a_paused_round_stops_and_a_failed_one_resumes(tmp_path):
     script = harness(tmp_path, "grpo_round") + """
 mkdir -p adapter arm/checkpoint-50; touch adapter/adapter_config.json
+""" + sh_checkpoint("arm/checkpoint-50") + """
 watched() { echo "$*" >> calls.txt; return ${NEXT_RC}; }
 NEXT_RC=3 grpo_round 42 adapter probe; echo $? > paused_rc
 wc -l < calls.txt > paused_calls

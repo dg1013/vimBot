@@ -15,6 +15,19 @@ import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+CKPT = REPO / "scripts" / "checkpoints.py"       # what the driver asks whether a checkpoint can be resumed from
+
+
+def safetensors(payload=b"\0\0\0\0"):
+    """A whole, tiny safetensors file: the checkpoint test reads the header and the length."""
+    head = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(head).to_bytes(8, "little") + head + payload
+
+
+def sh_checkpoint(path):
+    """Shell lines that write a checkpoint the trainers accept."""
+    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
+            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
 LOCAL = (REPO / "data" / "splits" / "val.jsonl").exists() and (REPO / "runs" / "qwen3.5-4b-grpo-gated-leg2").exists()
 local_only = pytest.mark.skipif(not LOCAL, reason="the splits and the served chain's runs are local-only")
 DRIVER = (HERE / "run.sh").read_text(encoding="utf-8")
@@ -43,7 +56,7 @@ def oneliner(name, src=DRIVER):
 def harness(tmp_path, *names, before=""):
     """The named functions of run.sh, with the card, the clock and python stubbed."""
     fns = "\n".join(function(n) for n in names)
-    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
+    return "\n".join(["set -uo pipefail", "cd %s" % tmp_path, "CKPT=%s" % CKPT, "RUN=run", "mkdir -p run", "STALL_MIN=30", "MAX_ATTEMPTS=3",
                       "PAUSED_RC=3", "POLL=0.05", "SLOW_STEP_S=30", "MODEL=m", "PY=true", "START=start",
                       "PROBE=probe.jsonl", "VAL=val.jsonl", "TEST=test.jsonl",
                       "status() { echo \"$*\" >> status.txt; }", oneliner("paused"), oneliner("rows_in"),
@@ -129,7 +142,7 @@ watched log2.txt kill sleep 30; echo $? > paused_rc
 def test_a_paused_round_stops_and_a_failed_one_resumes_with_its_gate_flags(tmp_path):
     script = harness(tmp_path, "has_checkpoint", "grpo_round") + """
 mkdir -p start arm/checkpoint-50; touch start/adapter_config.json
-touch arm/checkpoint-50/trainer_state.json arm/checkpoint-50/adapter_model.safetensors
+""" + sh_checkpoint("arm/checkpoint-50") + """
 watched() { echo "$*" >> calls.txt; return ${NEXT_RC}; }
 NEXT_RC=3 grpo_round arm 42 --difficulty probe.jsonl; echo $? > paused_rc
 wc -l < calls.txt > paused_calls

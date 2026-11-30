@@ -18,6 +18,7 @@
 #   setsid nohup bash scripts/grpo_opd/run.sh > /dev/null 2>&1 &
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+CKPT="$PWD/scripts/checkpoints.py"   # the trainers' own test of which checkpoint a run can continue from
 RUN=runs/grpo_opd_2026-11-04
 STEPS=${STEPS:-"check s42 s7"}
 MODEL=qwen3.5-4b
@@ -125,7 +126,7 @@ grpo_round() {   # <seed> <adapter> <probe file>: resumed, never restarted
   while [ $attempt -lt $MAX_ATTEMPTS ]; do
     attempt=$((attempt + 1))
     local resume=()
-    if ls -d "$out"/checkpoint-* > /dev/null 2>&1; then resume=(--resume); fi
+    if python3 "$CKPT" latest "$out" > /dev/null 2>&1; then resume=(--resume); fi
     status "round s$s: waiting for an idle card"
     wait_idle || return 1
     status "round s$s attempt $attempt ${resume[*]:-(fresh)}: from $adapter -> $out"
