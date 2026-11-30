@@ -21,7 +21,9 @@ latency, p-hat) come straight from the run artifacts.
 import argparse
 import collections
 import difflib
+import functools
 import glob
+import hashlib
 import json
 import os
 import re
@@ -338,6 +340,38 @@ def read_train_log(run):
     return out
 
 
+ORACLE = ("evaluate.py", "executor.py", "sandbox.py", "scope.py")   # src/ files a verdict comes from
+
+
+@functools.lru_cache(maxsize=1)
+def oracle_version():
+    """The oracle's own code and the vim build it drives: a re-scored row is reused only under both."""
+    h = hashlib.sha256()
+    for name in ORACLE:
+        h.update((REPO / "src" / name).read_bytes())
+    try:
+        from executor import VIM_BIN
+        out = subprocess.run([VIM_BIN, "--version"], capture_output=True, text=True, timeout=30).stdout
+        h.update("\n".join(out.splitlines()[:3]).encode("utf-8"))
+    except (OSError, subprocess.SubprocessError):
+        h.update(b"no vim")
+    return h.hexdigest()
+
+
+def rescore_key(inputs, cases):
+    """Everything a re-scored result depends on: the input files (predictions, completions), each
+    scored case's buffers, cursor and mode, and the oracle. Part of the cache file's name, so a
+    changed input finds no cache and is scored again."""
+    h = hashlib.sha256(oracle_version().encode("utf-8"))
+    for path in inputs:
+        h.update(path.read_bytes() if path.exists() else b"-")
+        h.update(b"\0")
+    for c in sorted(cases, key=lambda c: c["id"]):
+        h.update(json.dumps([c["id"], c.get("mode"), c.get("cursor"), c["buffer_before"], c["buffer_after"]],
+                            ensure_ascii=False).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
 def per_case_results(run, split, cases_by_id, rescore):
     """{id: exec-log-like dict}; from exec_<split>.jsonl or by re-executing preds."""
     d = RUNS / run
@@ -347,22 +381,26 @@ def per_case_results(run, split, cases_by_id, rescore):
     preds = d / f"preds_{split}.jsonl"
     if not preds.exists():
         return {}, None
-    cache = CACHE / f"{run.replace('/', '__')}__exec_{split}.jsonl"
+    completions = d / f"completions_{split}.jsonl"
+    pmap = {}
+    for r in jl(preds):
+        # a prediction without a mode takes its case's, as the evaluator reads it: the key
+        # stays absent rather than None, which the harness would refuse
+        pmap[r["id"]] = {k: r[k] for k in ("command", "mode") if r.get(k) is not None}
+        pmap[r["id"]].setdefault("command", None)
+    # a completion that failed the output grammar has no prediction row; it
+    # is a parse failure (invalid, no match), scored as such
+    for r in jl(completions):
+        if r["id"] not in pmap and r.get("parse_ok") is False:
+            pmap[r["id"]] = {"command": None, "parse_failure": True}
+    cases = [cases_by_id[i] for i in pmap if i in cases_by_id]
+    if not cases:
+        return {}, None
+    cache = CACHE / ("%s__exec_%s.%s.jsonl" % (run.replace("/", "__"), split, rescore_key((preds, completions), cases)))
     if cache.exists():
         return {r["id"]: r for r in jl(cache)}, "re-scored (cached)"
     if not rescore:
         return {}, "preds only (re-scoring disabled)"
-    pmap = {}
-    for r in jl(preds):
-        pmap[r["id"]] = {"command": r.get("command"), "mode": r.get("mode")}
-    # a completion that failed the output grammar has no prediction row; it
-    # is a parse failure (invalid, no match), scored as such
-    for r in jl(d / f"completions_{split}.jsonl"):
-        if r["id"] not in pmap and r.get("parse_ok") is False:
-            pmap[r["id"]] = {"command": None, "mode": None, "parse_failure": True}
-    cases = [cases_by_id[i] for i in pmap if i in cases_by_id]
-    if not cases:
-        return {}, None
     # parallel scoring: run the harness on 8 shards and merge per_case
     scorable = [c for c in cases if not pmap[c["id"]].get("parse_failure")]
     shards = [scorable[i::8] for i in range(8)]
@@ -378,17 +416,19 @@ def per_case_results(run, split, cases_by_id, rescore):
                             "timeout": False, "mode": c.get("mode"), "command": None}
     CACHE.mkdir(parents=True, exist_ok=True)
     rows = []
-    with cache.open("w", encoding="utf-8") as fh:
-        for c in cases:
-            e = per.get(c["id"])
-            if e is None:
-                continue
-            rec = {"id": c["id"], "category": c.get("category")}
-            rec.update(e)
-            rec.setdefault("command", pmap[c["id"]]["command"])
-            rec.setdefault("mode", pmap[c["id"]]["mode"] or c.get("mode"))
-            rows.append(rec)
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    for c in cases:
+        e = per.get(c["id"])
+        if e is None:
+            continue
+        rec = {"id": c["id"], "category": c.get("category")}
+        rec.update(e)
+        rec.setdefault("command", pmap[c["id"]]["command"])
+        rec.setdefault("mode", pmap[c["id"]].get("mode") or c.get("mode"))
+        rows.append(rec)
+    # published whole, once every row is scored: a cache file is never a partial run
+    staged = cache.with_name(cache.name + ".partial")
+    staged.write_text("".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in rows), encoding="utf-8")
+    os.replace(staged, cache)
     return {r["id"]: r for r in rows}, "re-scored %s" % TODAY
 
 
