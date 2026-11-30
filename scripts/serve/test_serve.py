@@ -8,7 +8,9 @@ evaluate.score -> run_vim), so the rule is tested on real executions:
 - prompt rendering matches the evaluation harness token for token;
 - agreeing samples answer and disagreeing ones ask;
 - failed samples count against agreement;
-- the reply closes the dialogue;
+- the reply closes the dialogue, a failed reply can be retried, and an
+  expired dialogue is refused without waiting for a sweep;
+- a command outside the editing scope is refused, on both paths, without its text;
 - the sandbox gets the settings file's timeout;
 - the MCP tools round-trip in process.
 """
@@ -109,6 +111,55 @@ def test_an_empty_question_falls_back_to_the_answer():
     assert out["type"] == "command" and out["rule"]["fallback"]
 
 
+@pytest.mark.parametrize("answer", ["ex: !touch /tmp/vimbot-x", "ex: w! /tmp/vimbot-out",
+                                    "ex: call system('ls')", "keys: :!ls<CR>"])
+def test_a_command_outside_the_scope_is_refused_without_its_text(answer):
+    rt = _rt(direct=answer)                          # the samples agree, so it answers directly
+    out = rt.translate("Rename the first word", BUFFER)
+    assert out["type"] == "refused" and "outside the editing scope" in out["reason"]
+    assert not {"command", "paste", "completion"} & set(out)
+
+
+def test_the_answer_after_a_reply_is_screened_too():
+    rt = _rt(samples=["ex: s/alpha/x/"] * 4 + ["ex: s/beta/y/"] * 4, turn2="ex: w! /tmp/vimbot-out")
+    q = rt.translate("Change a word", BUFFER)
+    done = rt.reply(q["dialogue_id"], "the second")
+    assert done["type"] == "refused" and not {"command", "paste"} & set(done)
+
+
+class FlakyEndpoint(ScriptedEndpoint):
+    """Turn 2 fails once, the way a model server that times out does."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.failures = 1
+
+    def complete(self, text, max_tokens, **kw):
+        if text.startswith("OFFER/4|") and self.failures:
+            self.failures -= 1
+            raise RuntimeError("the model endpoint did not answer")
+        return super().complete(text, max_tokens, **kw)
+
+
+def test_a_reply_that_fails_on_the_model_side_can_be_sent_again():
+    rt = RT.RoundTrip(FlakyEndpoint(samples=["ex: s/alpha/x/"] * 4 + ["ex: s/beta/y/"] * 4),
+                      samples=8, max_agree=5)
+    q = rt.translate("Change a word", BUFFER)
+    with pytest.raises(RuntimeError):
+        rt.reply(q["dialogue_id"], "the second")
+    done = rt.reply(q["dialogue_id"], "the second")
+    assert done["type"] == "command" and done["command"] == "s/beta/x/"
+    assert rt.reply(q["dialogue_id"], "again")["type"] == "error"     # consumed by the answer
+
+
+def test_an_expired_dialogue_is_refused_even_without_a_sweep():
+    rt = _rt(samples=["ex: s/alpha/x/"] * 4 + ["ex: s/beta/y/"] * 4)
+    q = rt.translate("Change a word", BUFFER)
+    rt._dialogues[q["dialogue_id"]]["t"] -= rt.ttl + 1              # older than its time to live
+    out = rt.reply(q["dialogue_id"], "the second")
+    assert out["type"] == "error" and "expired" in out["message"]
+
+
 def test_the_sandbox_is_the_validation_path_with_the_settings_timeout(monkeypatch):
     from settings import load_settings
     seen = {}
@@ -164,3 +215,24 @@ def test_the_mcp_tools_round_trip_in_process():
     assert names == ["vimBot_reply", "vimBot_translate"]
     assert q["type"] == "question" and q["question"] == "Which word?"
     assert done["type"] == "command" and done["command"] == "s/beta/x/"
+
+
+def test_a_refused_sample_keeps_its_count_and_reason_and_loses_its_text():
+    """The answer was screened, but the evidence beside it listed every sampled command
+    as written, the ones the scope screen had refused included."""
+    import json
+
+    def execute(cases, answers, timeout, workers):
+        out = {}
+        for key, a in answers["x"].items():
+            refused = a["command"].startswith("!")
+            out[("x", key)] = {"valid": not refused, "blocked": "shell command" if refused else None,
+                               "timeout": False, "buffer_after": None if refused else "b\n"}
+        return out
+
+    ev = RT.sample_evidence({"id": "x", "buffer_before": "a\n"},
+                            ["ex: s/a/b/", "ex: s/a/b/", "ex: !touch MARKER", "not an answer"], execute, 5.0)
+    assert (ev["refused"], ev["failed"], ev["top"], ev["unparsed"]) == (1, 2, 2, 1)
+    assert {"mode": "ex", "n": 1, "status": "refused", "reason": "shell command"} in ev["commands"]
+    assert {"mode": "ex", "command": "s/a/b/", "n": 2, "status": "ok"} in ev["commands"]
+    assert "MARKER" not in json.dumps(ev)

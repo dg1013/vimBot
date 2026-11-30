@@ -18,7 +18,14 @@ question:
 
 `RoundTrip.reply(dialogue_id, reply)` continues a question. Turn 2 is the
 clarify dialogue (`protocol.turn2_messages`), greedy, read by the output
-grammar. One question at most; the dialogue closes after the reply.
+grammar. One question at most; the dialogue closes after a successful reply,
+and a reply that fails on the model's side can be sent again.
+
+Every command handed out, the single answer or turn 2's, first passes the
+scope screen (`scope.screen_dangerous`), the same check the sandbox applies
+before vim runs. The returned command is never executed, so without it a
+write, a shell escape or a script would reach the user as a line to paste.
+A refused command comes back as {"type": "refused", "reason"}, without its text.
 
 This is the policy pre-registered and confirmed on test v2 on 2026-10-10
 (+5.4, p 0.001), with the prompts it was measured on. Every result carries
@@ -41,6 +48,7 @@ from prompt import messages_for_case, parse_output                     # noqa: E
 from protocol import (ASK_PREFIX, QUESTION_MAX_TOKENS, cut_question,   # noqa: E402
                       turn1_messages, turn2_messages)
 import readings_protocol as R                                          # noqa: E402
+from scope import screen_dangerous                                     # noqa: E402
 
 ANSWER_MAX_TOKENS = 192          # dialogue.ANSWER_MAX_TOKENS, baseline.py's default
 
@@ -63,7 +71,7 @@ def sample_evidence(case, texts, execute, timeout):
                for i, (m, c) in enumerate(distinct)}
     executed = (execute([case], {case["id"]: answers}, timeout=timeout,
                         workers=max(1, min(8, len(answers)))) if answers else {})
-    masses, failed, rows = collections.Counter(), unparsed, []
+    masses, failed, refused, rows = collections.Counter(), unparsed, 0, []
     for i, key in enumerate(distinct):
         e = executed.get((case["id"], "c%d" % i))
         status = R.reading_status(case, e)
@@ -71,10 +79,16 @@ def sample_evidence(case, texts, execute, timeout):
             masses[R.norm_key(e["buffer_after"])] += counts[key]
         else:
             failed += counts[key]
-        rows.append({"mode": key[0], "command": key[1], "n": counts[key], "status": status})
+        if e is not None and e.get("blocked"):
+            # The scope screen refused this sample. The client gets its count and the reason, never
+            # its text: the evidence must not hand over a command the answer itself would not.
+            refused += counts[key]
+            rows.append({"mode": key[0], "n": counts[key], "status": "refused", "reason": e["blocked"]})
+        else:
+            rows.append({"mode": key[0], "command": key[1], "n": counts[key], "status": status})
     results = sorted(masses.values(), reverse=True)
     return {"k": len(texts), "distinct_commands": len(distinct), "unparsed": unparsed,
-            "failed": failed, "results": results, "top": results[0] if results else 0,
+            "failed": failed, "refused": refused, "results": results, "top": results[0] if results else 0,
             "commands": rows}
 
 
@@ -104,6 +118,10 @@ class RoundTrip:
             return dict(extra, type="error", message="the model's answer did not parse",
                         completion=completion)
         mode, command = parsed
+        reason = screen_dangerous(command, mode)
+        if reason:
+            return dict(extra, type="refused", mode=mode,
+                        reason="the model's answer is outside the editing scope: %s" % reason)
         return dict(extra, type="command", mode=mode, command=command,
                     paste=pasteable(mode, command), completion=completion)
 
@@ -149,13 +167,29 @@ class RoundTrip:
         return self._command(direct["texts"][0], info)
 
     def reply(self, dialogue_id, reply):
+        # Claim the dialogue: expired ones are refused whether or not a sweep ran, and a
+        # dialogue is consumed only once its answer is back, so a failed call can be retried.
         with self._lock:
-            d = self._dialogues.pop(dialogue_id, None)
+            d = self._dialogues.get(dialogue_id)
+            if d is not None and time.time() - d["t"] > self.ttl:
+                del self._dialogues[dialogue_id]
+                d = None
+            if d is not None and d.get("busy"):
+                return {"type": "error", "message": "dialogue %r is already being answered" % dialogue_id}
+            if d is not None:
+                d["busy"] = True
         if d is None:
             return {"type": "error", "message": "unknown or expired dialogue %r" % dialogue_id}
         t0 = time.perf_counter()
-        r = self.ep.complete(self.ep.render(turn2_messages(d["case"], d["question"], reply)),
-                             ANSWER_MAX_TOKENS)
+        try:
+            r = self.ep.complete(self.ep.render(turn2_messages(d["case"], d["question"], reply)),
+                                 ANSWER_MAX_TOKENS)
+        except Exception:
+            with self._lock:
+                d["busy"] = False
+            raise
+        with self._lock:
+            self._dialogues.pop(dialogue_id, None)
         info = {"dialogue_id": dialogue_id, "question": d["question"], "reply": reply,
                 "timings": {"turn2_s": r["latency_s"],
                             "total_s": round(time.perf_counter() - t0, 4)},
