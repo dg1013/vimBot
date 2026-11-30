@@ -240,11 +240,12 @@ def test_read_back_refuses_what_it_should(tmp_path):
     assert sandbox.read_back(str(tmp_path / "missing"), 100) is None
 
 
-def test_read_back_keeps_the_newline_handling_buffers_have_always_had(tmp_path):
-    # Text mode turns CRLF into LF; bytes would not, and rows would compare differently.
+def test_read_back_keeps_every_carriage_return(tmp_path):
+    # The universal-newline read turned CRLF into LF, so a command that left the carriage
+    # returns in place matched a row whose edit is removing them. What vim wrote comes back.
     path = tmp_path / "crlf"
-    path.write_bytes(b"a\r\nb\n")
-    assert sandbox.read_back(str(path), 100) == "a\nb\n"
+    path.write_bytes(b"a\r\nb\n\r")
+    assert sandbox.read_back(str(path), 100) == "a\r\nb\n\r"
 
 
 def test_nothing_outlives_a_timeout():

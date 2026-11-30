@@ -132,3 +132,11 @@ def test_every_handcrafted_row_states_where_its_tier_came_from(path):
            if r.get("tier") and r.get("tier_provenance") not in
            ("authored", "heuristic")]
     assert not bad, "tier with no provenance: %s" % bad[:5]
+
+
+def test_the_cursor_bound_counts_bytes_as_vim_does():
+    # "éa" is three bytes: columns 1-4 are on the line (4 is just past it), 5 is not.
+    ok, why = verify(_row(buffer_before="éa beta\n", cursor=[1, 9], gold_command="x"), {}, True)
+    assert ok is not None or "cursor col" not in (why or ""), why
+    row, why = verify(_row(buffer_before="éa\n", cursor=[1, 5], gold_command="x"), {}, True)
+    assert row is None and "cursor col 5 outside line 1 (3 bytes)" in why

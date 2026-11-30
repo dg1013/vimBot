@@ -52,6 +52,7 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
+import cursor_cols                      # noqa: E402  (one rule for where a cursor may be)
 from executor import run_vim            # noqa: E402
 from apply_instructions import leaks    # noqa: E402
 from build_corpus import DATASETS       # noqa: E402
@@ -162,12 +163,9 @@ def verify(row, index, triple_changed):
     except (TypeError, ValueError, IndexError):
         return None, "cursor must be [line, col]"
 
-    lines = norm(buf) or [""]
-    if not (1 <= cur[0] <= len(lines)):
-        return None, "cursor line %d outside the %d-line buffer" % (cur[0], len(lines))
-    if not (1 <= cur[1] <= max(1, len(lines[cur[0] - 1]) + 1)):
-        return None, ("cursor col %d outside line %d (%d chars)"
-                      % (cur[1], cur[0], len(lines[cur[0] - 1])))
+    why = cursor_cols.problem(norm(buf) or [""], cur)      # columns count bytes, as vim's do
+    if why:
+        return None, why
 
     ins = (row.get("instruction") or "").strip()
     if not ins:

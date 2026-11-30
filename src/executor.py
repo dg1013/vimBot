@@ -166,7 +166,9 @@ def run_vim(
         buffer_before (str): input buffer
         command (str): vim command
         mode (str):  = "ex" or "keys"
-        cursor (tuple[int, int]): (line, column)
+        cursor (tuple[int, int]): (line, column), both 1-based; the column
+            counts bytes, as vim's cursor() and editors' cursor APIs do (on an
+            ASCII line, bytes and characters are the same)
         timeout (float):  = seconds before process is killed
         restricted (bool):  = passes -Z; never set to False
         vim_bin (str):  =  binary to invoke, if missing FileNotFoundError
@@ -287,8 +289,11 @@ def run_vim(
                     + keys
                     + "\x1b:set write\r:wq!\r"
             )
+            # UTF-8, which vim reads under the box's C.UTF-8 locale. Every key
+            # convert_keys emits is ASCII, so the keys keep their bytes and
+            # literal text keeps its characters (latin-1 turned them into "?").
             with open(os.path.join(work, "keys.bin"), "wb") as fh:
-                fh.write(payload.encode("latin-1", "replace"))
+                fh.write(payload.encode("utf-8", "replace"))
             argv += ["-s", f"{sandbox.WORK}/keys.bin", buf_path]
 
         outcome = sandbox.run(argv, top, timeout, file_bytes=file_bytes,
@@ -347,8 +352,8 @@ def run_vim_on_file(
     Returns the run_vim() dict plus:
       source_path  str        the file that was read
     """
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        buffer_before = fh.read()
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        buffer_before = fh.read()          # newline="": the file's CRs reach vim as they are
 
     result = run_vim(
         buffer_before, command, mode=mode, cursor=cursor,
