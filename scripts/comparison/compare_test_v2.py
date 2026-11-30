@@ -76,6 +76,17 @@ def exec_match(path):
     return {r["id"]: int(bool(r["match"])) for r in load_jsonl(path)}
 
 
+def row_tokens(run_dir, ids):
+    """Mean generated and prompt tokens over `ids` from a run's own completions_test.jsonl,
+    or (None, None) when the run kept none: a blank, never another row's figure."""
+    path = pathlib.Path(run_dir) / "completions_test.jsonl"
+    if not path.exists():
+        return None, None
+    comp = {r["id"]: r for r in load_jsonl(path)}
+    return (sum(comp[i]["output_tokens"] for i in ids) / len(ids),
+            sum(comp[i]["prompt_tokens"] for i in ids) / len(ids))
+
+
 def majority_by_result(probe_rows, cases):
     """Per case: does the most common RESULT among the samples equal the gold?
     (The rule buckets by what each command does, so it needs the sandbox; as a
@@ -117,6 +128,13 @@ def build(cases):
     one = dict(gens=1, sandbox="no", asks=0.0, extra="—", deploy="served", gen_tokens=greedy_tok,
                prompt_tokens=sum(served_comp[i]["prompt_tokens"] for i in ids) / len(ids), latency="0.22 s")
     rv = RUNS / "remeasure_2026-09-25" / "v2"
+
+    def own(d, **extra):
+        """A trained row's measurements from its own run; latency was only measured on the
+        served stack."""
+        gen, prompt = row_tokens(d, ids)
+        return dict(one, deploy="—", latency="—", gen_tokens=gen, prompt_tokens=prompt, **extra)
+
     train_rows = [("sft-r1", "SFT round 1", rv / "qwen3.5-4b-sft"),
                   ("sft-grpo", "SFT + GRPO", rv / "qwen3.5-4b-grpo"),
                   ("served", "SFT + GRPO + difficulty-gated GRPO (the served adapter)", None),
@@ -125,11 +143,12 @@ def build(cases):
                   ("sft-plusglobal", "SFT on train + 926 proposed global prompts", RUNS / "qwen3.5-4b-sft-plusglobal")]
     retr = RUNS / "retrieval_2026-10-18"
     add("base-k0", "Qwen3.5-4B base, zero-shot", "A. One greedy answer: the 4B, trained", exec_match(retr / "base-k0" / "exec_test.jsonl"),
-        **{**one, "deploy": "—", "note": "fla-kernel rerun 2026-10-18; recorded 14.0% on the pure-torch path"})
+        **own(retr / "base-k0", note="fla-kernel rerun 2026-10-18; recorded 14.0% on the pure-torch path"))
     for name, label, d in train_rows:
-        out = served if d is None else exec_match(d / "exec_test.jsonl")
-        add(name, label, "A. One greedy answer: the 4B, trained", out,
-            **{**one, "deploy": "served" if name == "served" else "—"})
+        if d is None:
+            add(name, label, "A. One greedy answer: the 4B, trained", served, **one)
+        else:
+            add(name, label, "A. One greedy answer: the 4B, trained", exec_match(d / "exec_test.jsonl"), **own(d))
     others = [("9b-gated", "Qwen3.5-9B + SFT + GRPO + gated (step 0, NF4)", "qwen3.5-9b-grpo-gated"),
               ("seed-sft", "Seed-Coder-8B + SFT (NF4)", "seed-coder-8b-sft"),
               ("coder-sft", "Qwen2.5-Coder-7B + SFT (NF4)", "qwen2.5-coder-7b-sft"),

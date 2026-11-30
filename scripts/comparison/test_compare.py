@@ -44,3 +44,13 @@ def test_buffer_key_ignores_one_trailing_newline_only():
 
 def test_every_reference_figure_is_pinned():
     assert C.RECORDED["served"] == 233 and C.RECORDED["sample-rule"] == 256
+
+
+def test_a_rows_tokens_come_from_its_own_run_or_stay_blank(tmp_path):
+    import json
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "completions_test.jsonl").write_text("".join(
+        json.dumps({"id": i, "output_tokens": n, "prompt_tokens": 120}) + "\n" for i, n in (("a", 20), ("b", 26))))
+    assert C.row_tokens(run, ["a", "b"]) == (23.0, 120.0)
+    assert C.row_tokens(tmp_path / "exec-log-only", ["a", "b"]) == (None, None)
