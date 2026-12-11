@@ -549,6 +549,28 @@ def test_the_builder_does_not_replace_split_files_unasked(tmp_path, monkeypatch)
     assert (tmp_path / "report.md").exists() and (tmp_path / ".previous" / "train.jsonl").read_bytes() == before["train"]
 
 
+def test_two_builders_that_both_found_the_folder_empty_do_not_both_publish(tmp_path, monkeypatch):
+    """The empty-folder check ran before the lock was taken: two builds could both find the
+    folder empty, and the second then replaced the first one's files without --overwrite."""
+    import build_splits
+    (tmp_path / "corpus").mkdir()
+    rows = _fifteen(tmp_path / "corpus")
+    out = tmp_path / "splits"
+    real_allocate, first = build_splits.allocate, []
+
+    def allocate(*a, **kw):
+        if not first:                       # the second builder has looked; the first now runs whole
+            first.append(True)
+            _build(monkeypatch, tmp_path / "corpus", rows, "--smoke", "--outdir", str(out))
+        return real_allocate(*a, **kw)
+
+    monkeypatch.setattr(build_splits, "allocate", allocate)
+    with pytest.raises(SystemExit, match="already holds split files"):
+        _build(monkeypatch, tmp_path / "corpus", rows, "--smoke", "--outdir", str(out))
+    assert first and _files(out)
+    assert not list((out / ".previous").glob("*.jsonl"))          # nothing was replaced: one publication
+
+
 def test_a_proposal_that_fails_coverage_leaves_the_split_files_alone(tmp_path, monkeypatch, capsys):
     """The files were truncated and rewritten before the coverage verdict, so a
     refused proposal had already replaced them."""

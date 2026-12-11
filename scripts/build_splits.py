@@ -416,6 +416,16 @@ def verify_no_leakage(cases: list[dict], splits: dict[str, list[int]]) -> list[s
     return violations
 
 
+def refuse_to_replace(outdir: Path, overwrite: bool) -> None:
+    """Stop unless the folder holds no split rows, or --overwrite says to replace them."""
+    held = {s: sum(1 for _ in iter_jsonl(outdir / f"{s}.jsonl")) for s in ("train", "val", "test")
+            if (outdir / f"{s}.jsonl").exists()}
+    if any(held.values()) and not overwrite:
+        sys.exit(f"{outdir} already holds split files ({held}). A rebuild deals every row again, so "
+                 "verified test rows move; refresh_splits.py is how a frozen set changes. Pass "
+                 "--overwrite to replace them, or --outdir for somewhere else.")
+
+
 def main() -> None:
     # Two-pass parse: --settings supplies the defaults for the other flags.
     pre = argparse.ArgumentParser(add_help=False)
@@ -440,12 +450,7 @@ def main() -> None:
     args = ap.parse_args()
 
     outdir = Path(args.outdir)
-    held = {s: sum(1 for _ in iter_jsonl(outdir / f"{s}.jsonl")) for s in ("train", "val", "test")
-            if (outdir / f"{s}.jsonl").exists()}
-    if any(held.values()) and not args.overwrite:
-        sys.exit(f"{outdir} already holds split files ({held}). A rebuild deals every row again, so "
-                 "verified test rows move; refresh_splits.py is how a frozen set changes. Pass "
-                 "--overwrite to replace them, or --outdir for somewhere else.")
+    refuse_to_replace(outdir, args.overwrite)       # early, before the work; again under the lock
 
     cases = list(iter_jsonl(Path(args.cases)))
     if not cases:
@@ -556,6 +561,9 @@ def main() -> None:
         did = fileset.recover(outdir)
         if did:
             print(did)
+        # What the folder holds now decides, not what it held when this run looked: another
+        # builder may have published into it since, or an interrupted publication been finished.
+        refuse_to_replace(outdir, args.overwrite)
         fileset.publish(outdir, contents)
 
     print(f"train {len(splits['train'])}  val {len(splits['val'])}  "
