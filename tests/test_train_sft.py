@@ -575,6 +575,7 @@ def _old_pass(out_dir):
 
 
 def test_the_final_evaluation_publishes_its_files_with_the_summary_last(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
     import baseline
     _old_pass(tmp_path)
     _stub_final_eval(monkeypatch)
@@ -588,6 +589,7 @@ def test_the_final_evaluation_publishes_its_files_with_the_summary_last(tmp_path
 def test_a_rerun_killed_while_generating_leaves_the_earlier_pass_whole(tmp_path, monkeypatch):
     """completions_val.jsonl was truncated and rewritten in place while the old summary
     still marked the run finished: a kill left partial completions beside the old score."""
+    pytest.importorskip("torch")
     _old_pass(tmp_path)
     _stub_final_eval(monkeypatch, stop_after=2)
     with pytest.raises(KeyboardInterrupt):
@@ -596,6 +598,7 @@ def test_a_rerun_killed_while_generating_leaves_the_earlier_pass_whole(tmp_path,
 
 
 def test_a_rerun_killed_while_publishing_leaves_no_summary(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
     _old_pass(tmp_path)
     _stub_final_eval(monkeypatch)
     real, moved = Path.replace, []

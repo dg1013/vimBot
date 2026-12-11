@@ -12,8 +12,9 @@ of their own, so every file runs once.
 
 The GPU is hidden from the tests (they are model-free) unless
 CUDA_VISIBLE_DEVICES is already set. Exit status 0 when every suite passes,
-a suite whose tests all skip included; 1 when any fails, errors or collects
-nothing.
+a suite whose tests all skip included, whether each test skips itself or a
+file skips whole at import because a package it needs is not installed; 1
+when any fails, errors or has no test to run or skip.
 
     python scripts/run_tests.py                       # every suite
     python scripts/run_tests.py scripts/serve tests   # these suites
@@ -71,13 +72,26 @@ def counts(text):
     return found
 
 
+NO_TESTS = 5                                 # pytest's exit status when it collected no test
+
+
+def suite_passes(rc, found):
+    """Whether a suite's pytest process counts as a pass. Status 0 does. So does a suite that
+    collected nothing because its files skipped whole at import, as a test file does when it
+    asks for a package that is not installed before it defines its tests: pytest counts the
+    skips and still exits with NO_TESTS. A suite that holds no test at all exits the same
+    way, counts no skip, and is not a pass."""
+    return rc == 0 or (rc == NO_TESTS and found.get("skipped", 0) > 0)
+
+
 def run(suite, env, repo=REPO):
     t0 = time.monotonic()
     done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE",
                            *targets(suite, repo)], cwd=repo, env=env, capture_output=True, text=True)
     text = done.stdout + done.stderr
+    found = counts(text)
     return {"suite": suite, "rc": done.returncode, "seconds": round(time.monotonic() - t0, 1),
-            "ok": done.returncode == 0, **counts(text), "output": text}
+            "ok": suite_passes(done.returncode, found), **found, "output": text}
 
 
 def main(argv=None):

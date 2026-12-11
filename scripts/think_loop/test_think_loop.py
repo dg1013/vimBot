@@ -79,6 +79,7 @@ class CharTok:
 
 def test_the_stopping_check_fires_on_the_newline_that_completes_the_loop():
     torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     tok = CharTok()
     stop = LB.stopping(tok, LB.DEFAULT)
     looping = tok.encode("user: fix it\n<think>\nThe regex first.\n" + LINE * 9)
@@ -138,6 +139,7 @@ def test_the_finished_run_stays_without_the_breaker():
 # ------------------------------------------------------------ the drivers
 
 def tokenizer_or_skip():
+    pytest.importorskip("transformers")
     from transformers import AutoTokenizer
     import sys
     sys.path.insert(0, str(REPO / "scripts"))
@@ -224,7 +226,7 @@ def info_for(tok, T):
 
 def test_think_long_breaks_a_loop_and_its_finished_run_would_not(tmp_path, monkeypatch):
     tok = tokenizer_or_skip()
-    import torch
+    torch = pytest.importorskip("torch")
     E = load("think_long_extend_lb", REPO / "scripts" / "think_long" / "extend.py")
     T = E.T
     val = [case("v0", 2)]
@@ -264,7 +266,7 @@ def test_think_long_breaks_a_loop_and_its_finished_run_would_not(tmp_path, monke
 
 def test_think_label_breaks_a_loop_in_a_batch(tmp_path, monkeypatch):
     tok = tokenizer_or_skip()
-    import torch
+    torch = pytest.importorskip("torch")
     L = load("think_label_label_lb", REPO / "scripts" / "think_label" / "label.py")
     T = L.T
     train = [case("t0", 2), case("t1", 3)]

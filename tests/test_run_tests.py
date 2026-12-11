@@ -56,3 +56,14 @@ def test_one_failing_or_empty_suite_fails_the_run(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "FAIL" in out and "test_no" in out and "1 failed" in out
     assert T.main([str(tmp_path / "empty")]) == 1                # collects nothing: not a pass
+    # A suite whose one file skips whole at import, for want of a package, collects nothing
+    # either. Its tests all skipped, which is a pass, as it is when each test skips itself.
+    (tmp_path / "skips").mkdir()
+    (tmp_path / "skips" / "test_skips.py").write_text(
+        'import pytest\n\nabsent = pytest.importorskip("a_package_that_is_not_installed")\n\n\n'
+        "def test_needs_it():\n    assert absent\n")
+    capsys.readouterr()
+    assert T.main([str(tmp_path / "skips")]) == 0
+    out = capsys.readouterr().out
+    assert "1 skipped" in out and "FAIL" not in out and "1 suites: 0 passed, 0 failed, 1 skipped" in out
+    assert T.main([str(tmp_path / "skips"), str(tmp_path / "empty")]) == 1

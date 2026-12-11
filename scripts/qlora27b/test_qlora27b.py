@@ -38,6 +38,7 @@ def need(path):
 
 def tiny_model(seed=0):
     torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     from transformers import AutoModelForCausalLM
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
     cfg = Qwen3_5TextConfig(vocab_size=97, hidden_size=32, intermediate_size=64,

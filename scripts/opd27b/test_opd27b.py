@@ -124,6 +124,7 @@ def test_choice_seeds_and_orders():
 
 
 def test_final_chooses_then_calls_the_results_table_path(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
     import sys
     import types
     for r, m in enumerate((10, 12, 12, 11)):

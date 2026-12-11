@@ -269,6 +269,7 @@ def _gated_run(out_dir, resume=None, restore=True):
     trainer does. Returns the batches it trained on, in order."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
+    pytest.importorskip("accelerate")
     from transformers import Trainer, TrainerCallback, TrainingArguments
     from difficulty import make_gate_state, merge_unprobed, saved_gate_state, trim_log
 

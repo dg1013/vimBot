@@ -97,6 +97,7 @@ CLOSED_SCRIPT = "Line 3 goes.\n</think>\n\nex: 3d"
 
 
 def tokenizer_or_skip():
+    pytest.importorskip("transformers")
     from transformers import AutoTokenizer
     from baseline import load_registry
     reg = load_registry("qwen3.5-27b-think")

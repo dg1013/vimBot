@@ -295,6 +295,7 @@ def test_resume_rebuilds_the_harness_selection_from_its_history(tmp_path):
     with the same first-wins tie rule the live callback applies."""
     import json
     import train_sft
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     HarnessEval, _ = train_sft.make_callbacks(TrainerCallback)
     ev = HarnessEval(None, None, [], tmp_path, 50, 192, 5.0)
@@ -313,6 +314,7 @@ def test_resume_rebuilds_the_harness_selection_from_its_history(tmp_path):
 
 def test_resume_with_no_history_starts_selection_from_scratch(tmp_path):
     import train_sft
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     HarnessEval, _ = train_sft.make_callbacks(TrainerCallback)
     ev = HarnessEval(None, None, [], tmp_path, 50, 192, 5.0)
@@ -366,6 +368,7 @@ def test_resume_orphans_a_best_adapter_from_a_step_past_the_checkpoint(tmp_path)
     between leaves best/ from a step the resumed run will train again."""
     import json
     import train_sft
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     HarnessEval, _ = train_sft.make_callbacks(TrainerCallback)
     ev = HarnessEval(None, None, [], tmp_path, 50, 192, 5.0)
@@ -391,6 +394,7 @@ def test_last_window_is_evaluated_when_the_run_length_is_off_the_cadence(tmp_pat
     """max_steps 818 with evals every 50 would leave steps 801-818 trained but
     never scored, and final/ could never be selected."""
     import train_sft
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     from types import SimpleNamespace
     HarnessEval, _ = train_sft.make_callbacks(TrainerCallback)
@@ -461,6 +465,7 @@ def test_run_name_and_resume_config_are_separate_from_the_out_dir():
 # ------------------------------------------------------ graceful pause (2026-09-13)
 
 def _pauser(tmp_path):
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     return train_grpo.make_pause_callback(TrainerCallback, tmp_path)
 
@@ -533,6 +538,7 @@ def test_qlora_adapters_are_fp32_after_the_trainer_is_built():
 def test_pause_skips_the_end_of_training_eval(tmp_path):
     """A pause is not the end of training: no off-cadence eval, no best/ move."""
     import train_sft
+    pytest.importorskip("transformers")
     from transformers import TrainerCallback
     from types import SimpleNamespace
     HarnessEval, _ = train_sft.make_callbacks(TrainerCallback)

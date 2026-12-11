@@ -47,6 +47,7 @@ def test_divergence_and_answer_length():
 
 
 def test_prepare_finds_retargeted_rows_and_where_the_gold_departs():
+    pytest.importorskip("trl")
     distilled = [case("same", "ex", "%s/a/b/"), case("within", "keys", "x"), case("switch", "ex", ".,+1d")]
     golds = {c["id"]: c for c in [case("same", "ex", "%s/a/b/"), case("within", "keys", "dl"),
                                   case("switch", "keys", "dj")]}
@@ -112,6 +113,7 @@ def test_forward_rows_reads_the_positions_that_predict_the_completion():
 def test_encode_matches_the_trained_positions_with_the_real_tokenizer():
     """The masked part of a real row is exactly the single answer line and the template's end."""
     pytest.importorskip("transformers")
+    pytest.importorskip("trl")
     from transformers import AutoTokenizer
     sys.path.insert(0, str(REPO / "scripts"))
     from baseline import load_registry

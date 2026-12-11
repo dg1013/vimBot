@@ -78,6 +78,7 @@ def test_ban_at_first_never_writes_into_the_logits_it_is_given():
     # transformers keeps the tensor it hands a processor as the step's raw
     # logits; an in-place ban made log P(ask) = -inf on every case (2026-10-06)
     torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     import dialogue as D
     proc = D.ban_at_first((1, 3), n_prompt=4)
     raw = torch.zeros(1, 6)

@@ -42,6 +42,7 @@ def pass_row(cid, closed=True, cap=False, forced=False, mode="ex", command="2d")
 
 
 def tokenizer():
+    pytest.importorskip("transformers")
     from transformers import AutoTokenizer
     sys.path.insert(0, str(REPO / "scripts"))
     from baseline import load_registry
