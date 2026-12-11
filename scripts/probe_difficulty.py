@@ -18,6 +18,15 @@ train prompts at G = 8 are about 1.6 h with 8 prompts per call; 16 per call
 longest sample, not by the batch. Resumable: rows already in --out are
 skipped, so a killed probe is relaunched with the same command.
 
+A row is reused only when it says it was measured the way this run measures:
+each row records the probe's settings (the model and its base, a digest of the
+adapter's files, G, the sampling, the seed, the sandbox timeout) under `probe`,
+and a digest of its case's inputs under `case_key`. A file holding a row
+measured otherwise, or a row with no such record (written before rows carried
+it), is refused whole and left as it is: probe into a new --out. A row cut off
+in its write (a kill mid-line) is set aside beside the file before the run
+appends, and a row that does not parse anywhere else stops the run.
+
 Pausable like the trainer: one SIGTERM/SIGINT, or the file named by
 --stop-file appearing, makes the probe finish the call in flight, write its
 rows, leave a PAUSED marker beside the stop file and exit 3; a second signal
@@ -27,7 +36,8 @@ Output row (one per prompt; `select_frontier.py` reads k, G, step, source):
 
     {"id", "category", "tier", "mode", "k", "G", "p_hat", "states": {...},
      "distinct", "commands": [{"mode", "command", "state", "n"}, ...],
-     "step": 0, "source": "probe", "adapter", "temperature", "time"}
+     "step": 0, "source": "probe", "adapter", "temperature", "time",
+     "probe": {settings..., "key"}, "case_key"}
 
 Usage:
     python scripts/probe_difficulty.py --model qwen3.5-4b \\
@@ -40,6 +50,7 @@ Usage:
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -125,20 +136,109 @@ def build_arg_parser():
     return ap
 
 
-def already_probed(path):
-    ids = set()
+def repair_tail(path):
+    """Set aside a last row cut off in its write, before anything is appended. A kill in
+    the middle of a row leaves the file without its final newline; the next run's first row
+    was appended to the fragment, and the two were one unreadable line. A last line that
+    parses and only lost its newline gets the newline. Returns what it did, or None."""
     p = pathlib.Path(path)
     if not p.exists():
-        return ids
-    with p.open(encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if line:
-                try:
-                    ids.add(json.loads(line)["id"])
-                except (ValueError, KeyError):
-                    pass
-    return ids
+        return None
+    data = p.read_bytes()
+    if not data or data.endswith(b"\n"):
+        return None
+    start = data.rfind(b"\n") + 1
+    tail = data[start:]
+    try:
+        json.loads(tail.decode("utf-8"))["id"]
+    except (ValueError, KeyError, TypeError):
+        aside = p.with_name("%s.cut-off-%s" % (p.name, time.strftime("%Y%m%d-%H%M%S")))
+        aside.write_bytes(tail)
+        with p.open("r+b") as fh:
+            fh.truncate(start)
+        return "set aside a row cut off in its write (%d bytes) in %s" % (len(tail), aside)
+    with p.open("ab") as fh:
+        fh.write(b"\n")
+    return "the last row of %s had lost its newline: added" % p
+
+
+def probed_rows(path):
+    """The rows in a difficulty file. A line that does not parse is damage the probe did
+    not leave (it sets aside a cut-off last row before reading), so it stops the run; the
+    last line alone may still be cut off, for a caller that reads without repairing."""
+    p = pathlib.Path(path)
+    if not p.exists():
+        return []
+    lines = p.read_text(encoding="utf-8").split("\n")
+    rows = []
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            row["id"]
+        except (ValueError, KeyError, TypeError):
+            if n == len(lines):
+                break
+            sys.exit("%s:%d does not parse, and it is not the last line: the file is damaged. Nothing was "
+                     "probed; repair or move the file, then run again." % (p, n))
+        rows.append(row)
+    return rows
+
+
+def already_probed(path):
+    return {row["id"] for row in probed_rows(path)}
+
+
+def file_sha256(*paths):
+    h = hashlib.sha256()
+    for path in paths:
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
+def probe_settings(reg, adapter, base, args):
+    """Everything a row's k-of-G depends on besides its case. The adapter counts by its
+    files' contents, not its path: a folder trained again is another adapter."""
+    adapter = pathlib.Path(adapter)
+    settings = {"model": reg["name"], "hf_id": reg["hf_id"], "revision": reg["revision"], "base": base,
+                "adapter": str(adapter),
+                "adapter_sha256": file_sha256(adapter / "adapter_config.json",
+                                              adapter / "adapter_model.safetensors"),
+                "G": args.num_generations, "temperature": args.temperature, "top_p": 1.0, "top_k": 0,
+                "max_completion_length": args.max_completion_length, "seed": args.seed,
+                "sandbox_timeout_s": args.timeout}
+    same = {k: v for k, v in settings.items() if k != "adapter"}       # where it lies is no part of it
+    settings["key"] = hashlib.sha256(json.dumps(same, sort_keys=True).encode()).hexdigest()[:16]
+    return settings
+
+
+def case_key(case):
+    """A digest of what the probe reads from a case: the prompt's parts and the result."""
+    fields = [case["instruction"], case["buffer_before"], case["buffer_after"], case.get("cursor") or [1, 1]]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:16]
+
+
+def reuse_problem(rows, settings, cases):
+    """Why the rows already in --out cannot stand beside this run's, or None. A difficulty
+    file is one measurement: rows of another adapter or G or sampling, or of another version
+    of a case, would pool with this run's in the book as if they were the same."""
+    unrecorded = [r for r in rows if not isinstance(r.get("probe"), dict) or "key" not in r["probe"]]
+    if unrecorded:
+        return ("%d row(s) carry no record of how they were measured, so they cannot be told apart "
+                "from another adapter's or another G's" % len(unrecorded))
+    other = [r for r in rows if r["probe"]["key"] != settings["key"]]
+    if other:
+        theirs = other[0]["probe"]
+        diff = sorted(k for k in settings if k not in ("key", "adapter") and theirs.get(k) != settings[k])
+        return "%d row(s) were measured with other settings (%s)" % (len(other), ", ".join(diff) or "key")
+    want = {c["id"]: case_key(c) for c in cases}
+    changed = [r["id"] for r in rows if r["id"] in want and r.get("case_key") != want[r["id"]]]
+    if changed:
+        return "%d row(s) were measured on another version of their case (first: %s)" % (len(changed), changed[0])
+    return None
 
 
 def trim_completion(row, eos_id, pad_id):
@@ -198,7 +298,16 @@ def main() -> int:
         cases = [c for c in cases if c["id"] in wanted]
     if args.limit:
         cases = cases[:args.limit]
-    done = already_probed(args.out)
+    rows = probed_rows(args.out)                      # a row cut off in its write is not read
+    settings = probe_settings(reg, adapter, base_quant_name(load_in_4bit), args)
+    problem = reuse_problem(rows, settings, cases)
+    if problem:
+        sys.exit("%s: %s. Nothing was probed and the file is left as it is; probe into a new --out."
+                 % (args.out, problem))
+    repaired = repair_tail(args.out)                  # before this run appends to it
+    if repaired:
+        print(repaired, flush=True)
+    done = {r["id"] for r in rows}
     todo = [c for c in cases if c["id"] not in done]
     pause = PauseRequest(args.stop_file)
     if pause.marker() is not None:
@@ -253,7 +362,8 @@ def main() -> int:
                 ids = [trim_completion(row, eos_id, pad_id) for row in gen[j * G:(j + 1) * G]]
                 row = observe(case, ids, tok, eos_id, args.timeout, pool)
                 row.update({"step": 0, "source": "probe", "adapter": str(adapter),
-                            "temperature": args.temperature, "time": stamp})
+                            "temperature": args.temperature, "time": stamp,
+                            "probe": settings, "case_key": case_key(case)})
                 fh.write(json.dumps(row) + "\n")
                 tally[row["shelf"]] += 1
                 tally["fuel"] += row["fuel"]

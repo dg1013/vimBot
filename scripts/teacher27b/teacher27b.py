@@ -345,7 +345,7 @@ def cmd_greedy(args):
 
 def cmd_samples(args):
     from concurrent.futures import ThreadPoolExecutor
-    from probe_difficulty import PauseRequest, already_probed, observe, trim_completion
+    from probe_difficulty import PauseRequest, already_probed, observe, repair_tail, trim_completion
     from train_sft import inference_mode
     if G % args.samples_per_call:
         sys.exit("--samples-per-call must divide G = %d" % G)
@@ -355,6 +355,9 @@ def cmd_samples(args):
         cases = cases[:args.limit]
     train_by_id = {r["id"]: r for r in load_jsonl(str(TRAIN))}
     plan = {r["id"]: r for r in load_jsonl(str(pathlib.Path(args.plans) / (SAMPLES_PLAN + ".jsonl")))}
+    repaired = repair_tail(out_path)                  # a row cut off in its write, before appending
+    if repaired:
+        print(repaired, flush=True)
     done = already_probed(out_path)
     todo = [c for c in cases if c["id"] not in done]
     print("samples: %d rows, %d already in %s, %d to do; G = %d in calls of %d, T = %.1f"
