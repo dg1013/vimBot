@@ -162,6 +162,38 @@ def test_cost_without_an_accuracy_keeps_the_timing_and_leaves_per_solved_blank()
     assert row["usd_per_1000_solved"] == round(1.0 * 1000 / 3600 * 0.30, 4)
 
 
+def test_each_system_is_priced_at_its_own_measured_accuracy_or_left_blank():
+    """The single answer's cost per solved task was priced at a fixed 51.9% (the harness's
+    figure for one adapter), even in a run that measured no accuracy at all."""
+    tp = {"single answer (4B greedy)": [{"concurrency": 8, "req_per_s": 20.0}],
+          "pooled pick": [{"concurrency": 1, "req_per_s": 0.5}]}
+    rows = M.cost_rows(tp, {"greedy": 50.0, "pooled": 62.5, "4b": 55.0}, 0.30)
+    assert rows["single answer (4B greedy)"]["val_exec_match"] == 50.0
+    assert rows["single answer (4B greedy)"]["gpu_s_per_solved"] == round(0.05 / 0.5, 3)
+    assert rows["pooled pick"]["val_exec_match"] == 62.5
+    timing_only = M.cost_rows(tp, {}, 0.30)
+    for row in timing_only.values():
+        assert row["gpu_s_per_solved"] is None and row["usd_per_1000_solved"] is None and "note" in row
+    assert M.cost_rows(tp, {"pooled": 62.5}, 0.30)["single answer (4B greedy)"]["gpu_s_per_solved"] is None
+    assert "51.9" not in (HERE / "measure.py").read_text(encoding="utf-8")
+
+
+def test_the_greedy_accuracy_comes_from_the_pass_rows():
+    val = [{"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "d"}]
+    rows = [{"id": "a", "mode": "ex", "command": "1d"}, {"id": "b", "mode": "ex", "command": "2d"},
+            {"id": "c", "mode": None, "command": None}, {"id": "d", "mode": "keys", "command": "dd"}]
+    seen = {}
+
+    def score(cases, preds):
+        seen.update(preds)
+        return {"n_match": sum(1 for p in preds.values() if p["command"] in ("1d", "dd"))}
+    assert M.greedy_accuracy(rows, val, score) == 50.0
+    assert sorted(seen) == ["a", "b", "d"]                       # an unparsed answer is no answer
+    src = (HERE / "measure.py").read_text(encoding="utf-8")
+    assert 'staged.replace(out / "served_greedy_val.jsonl")' in src
+    assert src.index("res_g, thr_g = run_concurrent(greedy, val, 8)") < src.index('report["cost"] = cost_rows(')
+
+
 # ------------------------------- the follow-up report and its saved passes (2026-11-30)
 
 def _followup_rep(first=None):

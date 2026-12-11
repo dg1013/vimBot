@@ -4,14 +4,18 @@
   accuracy    every val row through the served pooled pick (concurrency 8), scored by
               the harness; the same requests also give the 4B-only and 9B-only picks
               (scores are per command, so a single model's pick is the best of its own
-              candidates). Compared with the offline numbers (val: pooled 59.6%).
+              candidates). Compared with the offline numbers (val: pooled 59.6%). Every
+              val row also goes through the 4B's single answer (greedy), the accuracy its
+              cost per solved task is priced at.
   latency     one request at a time on the first N val rows: the 4B's single answer (greedy),
               the 4B's 8 samples + the verifier, and the pooled pick; p50 / p95.
   throughput  requests/s, p50 / p95 at concurrency 1 / 8 / 32 for the single answer and the
               pooled pick; GPU memory in use.
   cost        GPU-seconds per request = 1 / requests/s at the best concurrency (the
-              deployment holds the whole card); per solved task = per request / exec-match;
-              dollars at --gpu-hour (stated in the report, never assumed silently).
+              deployment holds the whole card); per solved task = per request / the val
+              exec-match measured for that system on the served endpoint, this launch or
+              a saved pass of the whole of val, and blank without one; dollars at
+              --gpu-hour (stated in the report, never assumed silently).
 
     python scripts/serve_pooled/measure.py --out runs/serve_pooled
 """
@@ -79,6 +83,23 @@ def cost_row(throughput, pct_match, gpu_hour):
     else:
         row["note"] = "no val accuracy for this pick: cost per solved task needs the accuracy pass"
     return row
+
+
+# Each timed system and the accuracy it is priced at: its own, measured on the served endpoint.
+COST_ROWS = (("single answer (4B greedy)", "greedy"), ("pooled pick", "pooled"))
+
+
+def cost_rows(throughput, accuracy, gpu_hour):
+    """The cost rows of the timed systems, each per solved task at the val accuracy measured
+    for it (`accuracy`, %), or blank per solved where none was measured."""
+    return {name: cost_row(throughput[name], accuracy.get(key), gpu_hour) for name, key in COST_ROWS}
+
+
+def greedy_accuracy(rows, val, score):
+    """Val exec-match (%) of the single answers in a pass's rows; an unparsed answer counts
+    as no answer."""
+    preds = {r["id"]: {"command": r["command"], "mode": r["mode"]} for r in rows if r["command"] is not None}
+    return round(100 * score(val, preds)["n_match"] / len(val), 1)
 
 
 def saved_pass_problem(saved, val):
@@ -149,6 +170,14 @@ def main():
                                     | {"candidates": [{"mode": c["mode"], "command": c["command"], "n": c["n"],
                                                        "from": c["from"], "score": c["score"]} for c in r["candidates"]]}) + "\n")
         staged.replace(out / "served_val.jsonl")         # the name appears only once the whole pass is written
+        res_g, thr_g = run_concurrent(greedy, val, 8)
+        report["accuracy_val"]["greedy"] = greedy_accuracy(res_g, val, score)
+        report["accuracy_greedy_run"] = thr_g
+        staged = out / "served_greedy_val.jsonl.partial"
+        with staged.open("w") as fh:
+            for r in res_g:
+                fh.write(json.dumps({k: r[k] for k in ("id", "mode", "command", "latency_s")}) + "\n")
+        staged.replace(out / "served_greedy_val.jsonl")
         print("accuracy on val:", report["accuracy_val"], thr, flush=True)
         keep()
     elif (out / "served_val.jsonl").exists():
@@ -172,6 +201,14 @@ def main():
         report["accuracy_run"] = {"concurrency": 8, "requests": len(saved), "p50_s": round(pct(lat8, 50), 3),
                                   "p95_s": round(pct(lat8, 95), 3), "note": "from the saved accuracy pass"}
         print("accuracy on val (saved pass):", report["accuracy_val"], flush=True)
+    if args.skip_accuracy and (out / "served_greedy_val.jsonl").exists():
+        saved = load_jsonl(out / "served_greedy_val.jsonl")
+        problem = saved_pass_problem(saved, val)
+        if problem:
+            sys.exit("%s is not a finished accuracy pass (%s): run without --skip-accuracy to make one"
+                     % (out / "served_greedy_val.jsonl", problem))
+        report.setdefault("accuracy_val", {})["greedy"] = greedy_accuracy(saved, val, score)
+        print("greedy accuracy on val (saved pass):", report["accuracy_val"]["greedy"], flush=True)
 
     # latency, one at a time
     cases = val[:args.latency_n]
@@ -203,11 +240,9 @@ def main():
     report["throughput"] = tp
     keep()
 
-    # cost: GPU-seconds per request at the best measured throughput; per solved task by val accuracy
-    acc_map = report.get("accuracy_val", {})
-    report["cost"] = {name: cost_row(tp[name], acc_map.get(key) if key else 51.9, args.gpu_hour)
-                      for name, key in (("single answer (4B greedy)", None),   # 51.9%: the 4B single
-                                        ("pooled pick", "pooled"))}         # answer on val (recorded)
+    # cost: GPU-seconds per request at the best measured throughput; per solved task at each
+    # system's own val accuracy on this endpoint, or blank where none was measured
+    report["cost"] = cost_rows(tp, report.get("accuracy_val", {}), args.gpu_hour)
     (out / "measure.json").write_text(json.dumps(report, indent=1) + "\n")
     partial.unlink(missing_ok=True)
     print(json.dumps(report["cost"], indent=1))
