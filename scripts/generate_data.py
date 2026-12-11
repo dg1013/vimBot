@@ -11,14 +11,16 @@ Candidate schema (one scenario per line, 1-3 instruction paraphrases):
     tier           "T1" | "T2" | "T3"
     mode           "ex" | "keys"
     buffer_before  str
-    cursor         [line, col]   optional, default [1, 1]
+    cursor         [line, col]   optional: left out or null is [1, 1]; a place in
+                                 buffer_before, its column in bytes as vim counts them
     command        str    the gold command
     buffer_after   str    the buffer the teacher claims the command produces
     instructions   [str]  natural-language paraphrases (each becomes a case)
     domain         str    optional buffer-content domain tag
 
 Validation stages, each a reject_reason in data/quarantine.jsonl:
-    parse              missing/ill-typed fields, multi-line command
+    parse              missing/ill-typed fields, multi-line command, a cursor
+                       that is not a place in buffer_before
     excluded_scope     frozen-scope screen (save/quit, macros, registers,
                        visual, multi-file, :normal, shell). Best-effort
                        static screens; the execution comparison below is the
@@ -65,7 +67,9 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(REPO / "scripts"))
 
+import cursor_cols  # noqa: E402
 from executor import _KEYMAP, run_vim  # noqa: E402
 from settings import load_settings  # noqa: E402
 from scope import ex_fragments_from_keys, screen_dangerous  # noqa: E402
@@ -104,6 +108,13 @@ def _well_formed(cand) -> bool:
     return isinstance(ins, list) and all(isinstance(i, str) for i in ins)
 
 
+def cursor_of(cand: dict):
+    """The candidate's cursor, [1, 1] when it states none: the field left out, or null.
+    Hashing, validation and execution all read it here, so they cannot disagree."""
+    cursor = cand.get("cursor")
+    return [1, 1] if cursor is None else cursor
+
+
 def candidate_id(cand: dict) -> str:
     """Stable content id used for resumability: everything that decides the
     outcome, the cursor and the claimed buffer included, so a corrected
@@ -115,7 +126,7 @@ def candidate_id(cand: dict) -> str:
     payload = json.dumps(
         [
             cand.get("category"), cand.get("tier"), cand.get("mode"),
-            cand.get("buffer_before"), [1, 1] if cand.get("cursor") is None else cand["cursor"],
+            cand.get("buffer_before"), cursor_of(cand),
             cand.get("command"), cand.get("buffer_after"),
             sorted(cand["instructions"]),
         ],
@@ -331,13 +342,16 @@ def parse_candidate(cand: dict, categories: dict, gen: dict | None = None) -> st
             isinstance(i, str) and i.strip() for i in cand["instructions"]
     ):
         return "instructions must be a non-empty list of non-empty strings"
-    cursor = cand.get("cursor", [1, 1])
+    cursor = cursor_of(cand)
     if (
             not isinstance(cursor, list) or len(cursor) != 2
-            or not all(isinstance(c, int) and c >= 1 for c in cursor)
+            or not all(isinstance(c, int) and not isinstance(c, bool) and c >= 1 for c in cursor)
     ):
         return f"bad cursor {cursor!r}"
-    return None
+    # vim moves a cursor that is not in the buffer (past the last line, past a line's end,
+    # inside a character), so the case would run from somewhere other than the place its
+    # prompt states. The same rule as the hand-authored gates.
+    return cursor_cols.problem(list(norm_buffer(cand["buffer_before"])) or [""], cursor)
 
 
 class Corpus:
@@ -350,6 +364,7 @@ class Corpus:
         self.kept_per_cell: dict[tuple[str, str], int] = defaultdict(int)
         self.kept: set[str] = set()        # candidates with cases in the output
         self.rejected: set[str] = set()    # candidates in the quarantine
+        self.stale = 0                     # parse rejects the current rules accept
 
     @property
     def processed(self) -> set[str]:
@@ -365,7 +380,11 @@ class Corpus:
             return True
         return cid in self.rejected and not retry_quarantined
 
-    def load_existing(self, out_path: Path, quarantine_path: Path) -> None:
+    def load_existing(self, out_path: Path, quarantine_path: Path,
+                      categories: dict | None = None, gen: dict | None = None) -> None:
+        """Index the kept cases and the rejects. Given the taxonomy, a parse reject that the
+        current rules accept is not held against its candidate: it was refused by a rule
+        that has changed, and is tried again."""
         for row in iter_jsonl(out_path):
             self.register_case(row)
             if "source_candidate" in row:
@@ -377,12 +396,17 @@ class Corpus:
                 seq = int(m.group(3))
                 self.next_seq[cell] = max(self.next_seq[cell], seq + 1)
         for row in iter_jsonl(quarantine_path):
+            fields = {k: row.get(k) for k in CANDIDATE_FIELDS}
+            if (categories is not None and row.get("reject_reason") == "parse"
+                    and parse_candidate(fields, categories, gen) is None):
+                self.stale += 1
+                continue
             if "candidate_id" in row:
                 self.rejected.add(row["candidate_id"])
             # a reject keeps the candidate's fields, so its id under the
             # current formula is known too: an unchanged candidate is still
             # done, and a corrected one is not
-            self.rejected.add(candidate_id({k: row.get(k) for k in CANDIDATE_FIELDS}))
+            self.rejected.add(candidate_id(fields))
 
     def register_case(self, row: dict) -> None:
         self.exact.add(
@@ -518,7 +542,7 @@ def process_candidate(
         if why:
             return reject("bad_keys_notation", why)
 
-    cursor = tuple(cand.get("cursor", [1, 1]))
+    cursor = tuple(cursor_of(cand))
     result = run_vim(
         cand["buffer_before"], command, mode=mode, cursor=cursor,
         timeout=timeout, vim_bin=vim_bin,
@@ -654,7 +678,9 @@ def ingest(args, gen, categories, out_path: Path, quarantine_path: Path) -> None
             print(f"finished a write to {path} that an earlier run was stopped in")
 
     corpus = Corpus()
-    corpus.load_existing(out_path, quarantine_path)
+    corpus.load_existing(out_path, quarantine_path, categories, gen)
+    if corpus.stale:
+        print(f"{corpus.stale} earlier parse reject(s) pass the current rules: tried again")
 
     n_candidates = n_skipped = n_kept_cases = n_rejected = 0
     reject_counts: dict[str, int] = defaultdict(int)

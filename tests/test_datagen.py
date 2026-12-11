@@ -791,6 +791,97 @@ def test_an_empty_cursor_is_not_the_default_one():
     assert candidate_id(dict(base, cursor=None)) == candidate_id(base) == candidate_id(dict(base, cursor=[1, 1]))
 
 
+# The categories these cases use, so the tests run where data/taxonomy.yaml does not exist (a clone).
+TWO_CATEGORIES = {"line-ops": {"quotas": {"T1": 1}}, "substitute": {"quotas": {"T1": 1}}}
+
+
+def run_here(tmp_path, cand, corpus=None):
+    """run_one, with the two categories above instead of the taxonomy file."""
+    corpus = corpus or Corpus()
+    out, quar = tmp_path / "cases.jsonl", tmp_path / "quarantine.jsonl"
+    kept, reason = process_candidate(cand, corpus, TWO_CATEGORIES, out, quar, timeout=5.0, vim_bin="vim")
+    return kept, reason, out, quar, corpus
+
+
+def test_a_cursor_that_is_not_a_place_in_the_buffer_is_refused(tmp_path):
+    """Only positive numbers were checked. A two-line case with its cursor on line 99 was
+    kept: vim moved the cursor to line 2, and the saved prompt still said line 99."""
+    two = dict(category="line-ops", mode="keys", command="dd", buffer_before="first\nsecond\n",
+               buffer_after="first\n", instructions=["delete the line the cursor is on"])
+    for cursor, why in (([99, 1], "cursor line 99 outside the 2-line buffer"),
+                        ([1, 9], "cursor col 9 outside line 1 (5 bytes)"),
+                        ([True, 1], "bad cursor [True, 1]")):
+        kept, reason, _, quar, _ = run_here(tmp_path, make_candidate(**two, cursor=cursor))
+        assert (kept, reason) == (0, "parse") and read_jsonl(quar)[-1]["detail"] == why, cursor
+    wide = dict(two, buffer_before="café au lait\nsecond\n", buffer_after="second\n",
+                instructions=["delete the first line"])
+    assert run_here(tmp_path, make_candidate(**wide, cursor=[1, 5]))[1] == "parse"       # inside the two-byte é
+    kept, reason, out, _, _ = run_here(tmp_path, make_candidate(**dict(wide, instructions=["remove line one"]),
+                                                                cursor=[1, 6]))           # the byte after it
+    assert (kept, reason) == (1, None) and read_jsonl(out)[-1]["cursor"] == [1, 6]
+    kept, reason, out, _, _ = run_here(tmp_path, make_candidate(**two, cursor=[2, 7]))    # one past the end: allowed
+    assert (kept, reason) == (1, None)
+
+
+def test_a_null_cursor_is_read_as_none_given_everywhere(tmp_path):
+    """Null and a missing cursor had one id, but only the missing one passed validation: a
+    candidate quarantined for `cursor: null`, then corrected by dropping the field, was
+    skipped as already rejected."""
+    stated = make_candidate(cursor=None)
+    left_out = make_candidate()
+    assert candidate_id(stated) == candidate_id(left_out)
+    kept, reason, out, quar, corpus = run_here(tmp_path, stated)
+    assert (kept, reason) == (2, None) and {tuple(r["cursor"]) for r in read_jsonl(out)} == {(1, 1)}
+    again = Corpus()
+    again.load_existing(out, quar, TWO_CATEGORIES)
+    assert again.done(left_out, candidate_id(left_out))                    # the same candidate, already kept
+
+
+def test_a_reject_the_current_rules_accept_does_not_block_its_corrected_candidate(tmp_path):
+    """A reject written when a null cursor was refused: the corrected candidate has its id."""
+    cand = make_candidate()
+    quar = tmp_path / "quarantine.jsonl"
+    quar.write_text(json.dumps(dict({k: cand.get(k) for k in ("category", "tier", "mode", "buffer_before", "command",
+                                                              "buffer_after", "instructions", "domain")},
+                                    cursor=None, candidate_id=candidate_id(cand), reject_reason="parse",
+                                    detail="bad cursor None", buffer_executed=None)) + "\n")
+    out = tmp_path / "cases.jsonl"
+    corpus = Corpus()
+    corpus.load_existing(out, quar)                                        # without the rules: every reject binds
+    assert corpus.done(cand, candidate_id(cand))
+    corpus = Corpus()
+    corpus.load_existing(out, quar, TWO_CATEGORIES)
+    assert corpus.stale == 1 and not corpus.done(cand, candidate_id(cand))
+    bad = make_candidate(command="%s/cat/dog/g\n2d")                       # still refused by today's rules
+    quar.write_text(json.dumps(dict(bad, candidate_id=candidate_id(bad), reject_reason="parse",
+                                    detail="multi-line command")) + "\n")
+    corpus = Corpus()
+    corpus.load_existing(out, quar, TWO_CATEGORIES)
+    assert corpus.stale == 0 and corpus.done(bad, candidate_id(bad))
+
+
+def test_a_corrected_cursor_is_taken_up_by_the_next_run(tmp_path, monkeypatch):
+    """Two runs of the generator: the first quarantines a cursor past the buffer's end, the
+    second keeps the corrected candidate instead of skipping it."""
+    import generate_data
+    taxonomy = tmp_path / "taxonomy.yaml"
+    taxonomy.write_text(json.dumps({"categories": {"line-ops": {"quotas": {"T1": 1}}}}))
+    out, quar, cands = tmp_path / "cases.jsonl", tmp_path / "quarantine.jsonl", tmp_path / "cands.jsonl"
+    base = dict(category="line-ops", mode="keys", command="dd", buffer_before="first\nsecond\n",
+                buffer_after="first\n", instructions=["delete the line the cursor is on"])
+
+    def run(cursor):
+        cands.write_text(json.dumps(make_candidate(**base, cursor=cursor)) + "\n")
+        monkeypatch.setattr(sys, "argv", ["generate_data.py", "--candidates", str(cands), "--taxonomy", str(taxonomy),
+                                          "--out", str(out), "--quarantine", str(quar)])
+        generate_data.main()
+
+    run([3, 1])
+    assert read_jsonl(out) == [] and read_jsonl(quar)[0]["detail"] == "cursor line 3 outside the 2-line buffer"
+    run([2, 1])
+    assert [r["cursor"] for r in read_jsonl(out)] == [[2, 1]]
+
+
 def test_two_generators_cannot_share_a_reject_file(tmp_path, monkeypatch):
     """A batch is finished by its place in the file, so a second writer of the same
     reject file would be cut back by the first one's recovery. The default reject file
