@@ -123,6 +123,31 @@ def load_jsonl(path: str) -> list[dict]:
     return rows
 
 
+def _identity(path: str) -> tuple | None:
+    """What changes when a file is replaced or rewritten: its inode, size and mtime."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def load_jsonl_set(*paths: str, attempts: int = 5) -> list[list[dict]]:
+    """The rows of files that only make sense together, such as train and val, read as
+    one version of the set. `load_jsonl` checks each file as it opens it, not the pair: a
+    set published in full between two reads gives the old train file beside the new val
+    file, and a row that moved from one to the other is in both. So each file's identity
+    is taken before and after the reads, and the reads are repeated while any file
+    changed under them."""
+    for _ in range(attempts):
+        before = [_identity(p) for p in paths]
+        rows = [load_jsonl(p) for p in paths]
+        if [_identity(p) for p in paths] == before:
+            return rows
+    sys.exit(f"{', '.join(paths)} kept changing while being read ({attempts} attempts); "
+             "run again once whatever is replacing them has finished.")
+
+
 def duplicate_ids(rows: list[dict]) -> list[str]:
     """The ids more than one row carries, each once, in the order first repeated."""
     seen: set = set()
@@ -261,6 +286,9 @@ def main() -> None:
     args = ap.parse_args()
 
     cases = load_jsonl(args.cases)
+    if not cases:
+        # 0 of 0 would otherwise read as every case matching, and exit 0
+        sys.exit(f"{args.cases}: no cases, so nothing was checked; an empty case file is not a pass.")
     twice = duplicate_ids(cases)
     if twice:
         sys.exit(f"{args.cases}: {len(twice)} id(s) on more than one row ({_named(twice)}). "

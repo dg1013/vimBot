@@ -87,6 +87,21 @@ def test_cli_exit_code_follows_exec_match(tmp_path):
     assert "exec_match  1/2" in bad.stdout and "NO PREDICTION" in bad.stdout
 
 
+def test_cli_fails_on_a_case_file_with_no_cases(tmp_path):
+    """0 matches of 0 cases counted as every case matching: the gold self-check passed on an
+    empty file, and so would CI on a dataset that failed to build."""
+    for name, text in (("empty.jsonl", ""), ("blank.jsonl", "\n  \n\n")):
+        cases = tmp_path / name
+        cases.write_text(text, encoding="utf-8")
+        p = subprocess.run([sys.executable, str(EVALUATE), "--cases", str(cases)], capture_output=True, text=True)
+        assert p.returncode == 1 and "no cases, so nothing was checked" in p.stderr and "exec_match" not in p.stdout
+        preds = tmp_path / "p.jsonl"
+        preds.write_text(json.dumps({"id": "a", "command": "1d"}) + "\n", encoding="utf-8")
+        p = subprocess.run([sys.executable, str(EVALUATE), "--cases", str(cases), "--predictions", str(preds)],
+                           capture_output=True, text=True)
+        assert p.returncode == 1 and "no cases" in p.stderr
+
+
 # --- execution log --------------------------------------------------------
 
 def test_score_keeps_what_vim_did_not_just_the_verdict():
@@ -249,3 +264,54 @@ def test_a_reader_stops_in_a_folder_that_is_part_way_through_being_replaced(tmp_
     assert p.returncode == 1 and "refresh_splits.py" in p.stderr and "exec_match" not in p.stdout
     (tmp_path / UNFINISHED_SET).unlink()
     assert len(load_jsonl(str(cases))) == 2
+
+
+def _ids(rows):
+    return [r["id"] for r in rows]
+
+
+def test_a_set_published_between_the_two_reads_is_read_again_whole(tmp_path, monkeypatch):
+    """A refresh that moves a row from train to val, start to finish between reading
+    train and reading val, used to leave that row in both: the old train file beside the
+    new val file. Nothing in either read was part-way through being replaced."""
+    import evaluate
+    sys.path.insert(0, str(REPO / "scripts"))
+    import fileset
+    row = lambda i: json.dumps({"id": i}) + "\n"                         # noqa: E731
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text(row("a") + row("b") + row("c"))
+    val.write_text(row("d"))
+    real, reads = evaluate.load_jsonl, []
+
+    def read_then_refresh(path):
+        rows = real(path)
+        reads.append(Path(path).name)
+        if len(reads) == 1:
+            with fileset.locked(tmp_path):
+                fileset.publish(tmp_path, {"train.jsonl": row("a") + row("b"), "val.jsonl": row("c") + row("d")})
+        return rows
+
+    monkeypatch.setattr(evaluate, "load_jsonl", read_then_refresh)
+    got_train, got_val = evaluate.load_jsonl_set(str(train), str(val))
+    assert (_ids(got_train), _ids(got_val)) == (["a", "b"], ["c", "d"])
+    assert not set(_ids(got_train)) & set(_ids(got_val))
+    assert reads == ["train.jsonl", "val.jsonl", "train.jsonl", "val.jsonl"]
+
+
+def test_files_that_never_hold_still_stop_the_read(tmp_path, monkeypatch):
+    import pytest
+    import evaluate
+    path = tmp_path / "train.jsonl"
+    path.write_text('{"id": "a"}\n')
+    real = evaluate.load_jsonl
+
+    def read_then_rewrite(p):
+        rows = real(p)
+        path.write_text(path.read_text() + '{"id": "x"}\n')
+        return rows
+
+    monkeypatch.setattr(evaluate, "load_jsonl", read_then_rewrite)
+    with pytest.raises(SystemExit, match="kept changing while being read"):
+        evaluate.load_jsonl_set(str(path), attempts=3)
+    monkeypatch.setattr(evaluate, "load_jsonl", real)
+    assert evaluate.load_jsonl_set(str(path)) == [real(str(path))]
