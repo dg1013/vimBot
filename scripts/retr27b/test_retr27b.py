@@ -441,27 +441,56 @@ def test_base_side_is_none_until_part_2_has_reported(tmp_path, monkeypatch):
     assert set(B.base_side(run, cases)) == {"direct", "rule"}
 
 
+CONDA_STUB = r'''#!/bin/bash
+# vllm serve as far as serve.sh can tell: the flags are kept, then the models it names are served on its port
+printf "%%s\n" "$@" > %s
+port="" names=()
+while [ $# -gt 0 ]; do
+  case "$1" in --port) port=$2; shift ;; --served-model-name) names+=("$2"); shift ;; --lora-modules) names+=("${2%%%%=*}"); shift ;; esac
+  shift
+done
+exec "%s" -c '
+import http.server, json, sys
+body = json.dumps({"data": [{"id": n} for n in sys.argv[2:]]}).encode()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+' "$port" "${names[@]}"
+'''
+
+
 def stubbed_serve(tmp_path, adapter):
-    """Runs serve.sh start with conda, curl and nvidia-smi stubbed, and returns the vLLM flags it passed."""
+    """Runs serve.sh start with conda and nvidia-smi stubbed, and returns the vLLM flags it passed."""
+    import os
+    import signal
+    import socket
     stubs = tmp_path / "bin"
     stubs.mkdir()
     args = tmp_path / "args.txt"
-    (stubs / "conda").write_text('#!/bin/bash\nprintf "%%s\\n" "$@" > %s\n' % args)
-    (stubs / "curl").write_text("#!/bin/bash\nexit 0\n")
+    (stubs / "conda").write_text(CONDA_STUB % (args, sys.executable))
     (stubs / "nvidia-smi").write_text("#!/bin/bash\necho 1\n")
     for f in stubs.iterdir():
         f.chmod(0o755)
-    env = {"PATH": "%s:/usr/bin:/bin" % stubs, "OUT": str(tmp_path / "out"), "HOME": str(tmp_path)}
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {"PATH": "%s:/usr/bin:/bin" % stubs, "OUT": str(tmp_path / "out"), "HOME": str(tmp_path),
+           "PORT": str(port), "EP_POLL": "1"}
     if adapter:
         env["ADAPTER"] = "some/adapter"
-    done = subprocess.run(["bash", str(HERE / "serve.sh"), "start"], capture_output=True, text=True, env=env, timeout=30)
-    assert done.returncode == 0, done.stderr
-    for _ in range(200):
-        if args.exists() and args.read_text():
-            break
-        import time
-        time.sleep(0.01)
-    return args.read_text().split("\n")
+    try:
+        done = subprocess.run(["bash", str(HERE / "serve.sh"), "start"], capture_output=True, text=True, env=env, timeout=60)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return args.read_text().split("\n")
+    finally:
+        pid = tmp_path / "out" / "vllm_27b.pid"
+        if pid.exists():
+            try:
+                os.kill(int(pid.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 def test_the_base_endpoint_has_no_adapter_and_the_larger_cache(tmp_path):

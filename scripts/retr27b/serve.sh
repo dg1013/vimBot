@@ -27,20 +27,11 @@ MAXLEN=${MAXLEN:-2400}
 BASE=${BASE:-runs/serve/qwen3.5-27b-text}
 mkdir -p "$OUT"
 export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
-. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
-
-up() {   # seconds
-  local t=0
-  until curl -s "http://127.0.0.1:$PORT/v1/models" > /dev/null 2>&1; do
-    sleep 5; t=$((t + 5))
-    if [ -f "$OUT/vllm_27b.pid" ] && ! kill -0 "$(cat "$OUT/vllm_27b.pid")" 2>/dev/null; then return 1; fi
-    if [ "$t" -ge "$1" ]; then return 1; fi
-  done
-  return 0
-}
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid; ep_free / ep_up
 
 case "${1:-start}" in
   start)
+    ep_free "$OUT/vllm_27b.pid" "$PORT" || exit 1
     lora=()
     if [ -n "$ADAPTER" ]; then lora=(--enable-lora --max-lora-rank 16 --max-loras 1 --lora-modules served27b="$ADAPTER"); fi
     mark=$(pid_mark)
@@ -51,7 +42,7 @@ case "${1:-start}" in
       --generation-config vllm --seed 0 "${lora[@]}" \
       >> "$OUT/vllm_27b.log" 2>&1 &
     pid_save $! "$OUT/vllm_27b.pid" "$mark"
-    up 900 || { echo "the 27B endpoint did not come up (see $OUT/vllm_27b.log)"; exit 1; }
+    ep_up "$OUT/vllm_27b.pid" "$PORT" qwen3.5-27b-base 900 || { echo "the 27B endpoint did not come up (see $OUT/vllm_27b.log)"; exit 1; }
     echo "27B up: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
   stop)

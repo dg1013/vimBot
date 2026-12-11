@@ -27,20 +27,11 @@ BASE=${BASE:-runs/serve/qwen3.5-27b-text}
 ADAPTER=${ADAPTER:-runs/qwen3.5-27b-sft-distill/best}
 mkdir -p "$OUT"
 export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
-. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid
-
-up() {   # seconds
-  local t=0
-  until curl -s "http://127.0.0.1:$PORT/v1/models" > /dev/null 2>&1; do
-    sleep 5; t=$((t + 5))
-    if [ -f "$OUT/vllm_27b.pid" ] && ! kill -0 "$(cat "$OUT/vllm_27b.pid")" 2>/dev/null; then return 1; fi
-    if [ "$t" -ge "$1" ]; then return 1; fi
-  done
-  return 0
-}
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid; ep_free / ep_up
 
 case "${1:-start}" in
   start)
+    ep_free "$OUT/vllm_27b.pid" "$PORT" || exit 1
     if [ "$EAGER" = 1 ]; then graphs=(--enforce-eager); else graphs=(--cudagraph-capture-sizes $CG); fi
     mark=$(pid_mark)
     VIMBOT_ENDPOINT=$mark setsid conda run --no-capture-output -n vimBot vllm serve "$BASE" \
@@ -52,7 +43,7 @@ case "${1:-start}" in
       --lora-modules served27b="$ADAPTER" \
       >> "$OUT/vllm_27b.log" 2>&1 &
     pid_save $! "$OUT/vllm_27b.pid" "$mark"
-    up 900 || { echo "the 27B endpoint did not come up (see $OUT/vllm_27b.log)"; exit 1; }
+    ep_up "$OUT/vllm_27b.pid" "$PORT" qwen3.5-27b-base 900 || { echo "the 27B endpoint did not come up (see $OUT/vllm_27b.log)"; exit 1; }
     echo "27B up: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
   stop)

@@ -82,3 +82,69 @@ pid_stop() {   # <pid file> [grace s]: TERM what it started, then KILL what is l
   rm -f "$file" "$file.start" "$file.mark"
   return 0
 }
+
+# Starting one. A start used to save the new pid over the record of an endpoint still running,
+# then take any answer on the port for its own: the old endpoint answered, the start said it was
+# up, and the one record of the old endpoint was gone, so nothing could stop it. Now a start
+# refuses while its record names a live endpoint or anything else holds the port, and counts as
+# up only once the process it started listens on the port and serves the model it named.
+#
+#   ep_free "$OUT/server.pid" 8011 || exit 1              # before anything is started
+#   mark=$(pid_mark)
+#   VIMBOT_ENDPOINT=$mark setsid some_server & pid_save $! "$OUT/server.pid" "$mark"
+#   ep_up "$OUT/server.pid" 8011 served-model-name 600 || exit 1
+#
+# EP_POLL is the wait between checks, in whole seconds (default 5).
+
+ep_listening() {   # <port>: does anything listen on it?
+  if command -v ss > /dev/null 2>&1; then
+    [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]
+  else
+    curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/" 2>/dev/null
+  fi
+}
+
+ep_owns() {   # <port> <mark>: does a process carrying the mark listen on the port?
+  local p
+  command -v ss > /dev/null 2>&1 || return 0          # no way to ask: the other checks stand alone
+  for p in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+    if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "VIMBOT_ENDPOINT=$2"; then return 0; fi
+  done
+  return 1
+}
+
+ep_free() {   # <pid file> <port>: may an endpoint be started here? Says why not.
+  local file=$1 port=$2 pid start mark
+  if [ -f "$file" ]; then
+    pid=$(cat "$file"); start=$(cat "$file.start" 2>/dev/null || true); mark=$(cat "$file.mark" 2>/dev/null || true)
+    if [ -n "$(pid_targets "$pid" "$start" "$mark")" ]; then
+      echo "the endpoint $file started is still running (pid $pid): stop it first; its record is kept"
+      return 1
+    fi
+  fi
+  if ep_listening "$port"; then
+    echo "port $port is in use by a process $file did not start: free it first"
+    return 1
+  fi
+  return 0
+}
+
+ep_up() {   # <pid file> <port> <served model name> <seconds>: wait until what was started serves
+  local file=$1 port=$2 name=$3 limit=$4 t=0 pid start mark poll=${EP_POLL:-5}
+  pid=$(cat "$file"); start=$(cat "$file.start" 2>/dev/null || true); mark=$(cat "$file.mark" 2>/dev/null || true)
+  while :; do
+    if [ -z "$(pid_targets "$pid" "$start" "$mark")" ]; then
+      echo "the endpoint $file started exited before it served"
+      return 1
+    fi
+    if curl -sf --max-time 10 "http://127.0.0.1:$port/v1/models" 2>/dev/null | grep -qF "\"$name\"" \
+        && ep_owns "$port" "$mark"; then
+      return 0
+    fi
+    if [ "$t" -ge "$limit" ]; then
+      echo "the endpoint $file started did not serve $name on port $port within $limit s"
+      return 1
+    fi
+    sleep "$poll"; t=$((t + poll))
+  done
+}
