@@ -260,9 +260,22 @@ def _safetensors(payload=b"\0\0\0\0"):
     return len(head).to_bytes(8, "little") + head + payload
 
 
+def _archive():
+    """A whole zip archive laid out the way torch.save writes one (made-up contents)."""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", b"made-up")
+    return buf.getvalue()
+
+
 def _complete_checkpoint(path):
     path.mkdir(parents=True)
     (path / "adapter_model.safetensors").write_bytes(_safetensors())
+    (path / "adapter_config.json").write_text("{}")
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
+        (path / name).write_bytes(_archive())
     (path / "trainer_state.json").write_text('{"global_step": %d}' % train_grpo.checkpoint_step(path))
 
 

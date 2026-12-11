@@ -1,9 +1,11 @@
 """Which checkpoint a run may resume from: the one test the trainers share
 (`scripts/checkpoints.py`), and what a fresh start does with an earlier run's leftovers.
 The drivers' use of the same test is pinned in `test_driver_checkpoints.py`."""
+import io
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -21,11 +23,25 @@ def safetensors(payload=b"\0\0\0\0"):
     return len(head).to_bytes(8, "little") + head + payload
 
 
-def checkpoint(root, step, adapter=None):
+def archive():
+    """A whole zip archive laid out the way torch.save writes one (made-up contents)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", b"made-up")
+        z.writestr("archive/version", b"3")
+    return buf.getvalue()
+
+
+def checkpoint(root, step, adapter=None, skip=()):
     d = root / ("checkpoint-%d" % step)
     d.mkdir(parents=True)
-    (d / "trainer_state.json").write_text('{"global_step": %d}' % step)
-    (d / "adapter_model.safetensors").write_bytes(safetensors() if adapter is None else adapter)
+    files = {"trainer_state.json": b'{"global_step": %d}' % step,
+             "adapter_model.safetensors": safetensors() if adapter is None else adapter,
+             "adapter_config.json": b"{}"}
+    files.update({name: archive() for name in checkpoints.TRAINING_STATE})
+    for name, data in files.items():
+        if name not in skip:
+            (d / name).write_bytes(data)
     return d
 
 
@@ -42,6 +58,40 @@ def test_a_checkpoint_with_a_cut_off_adapter_is_not_resumed_from(tmp_path, capsy
     assert said.count("ignoring incomplete") == 3 and "cut off: " in said and "inside its header" in said
     assert checkpoints.checkpoint_problem(tmp_path / "checkpoint-50") is None
     assert "cut off" in checkpoints.checkpoint_problem(tmp_path / "checkpoint-150")
+
+
+def test_a_newer_checkpoint_without_its_training_state_loses_to_an_older_complete_one(tmp_path, capsys):
+    """Given only the adapter and trainer_state.json, transformers resumed at the recorded
+    step with a fresh optimizer, a schedule started over and new random numbers, and the
+    old test called that checkpoint complete."""
+    checkpoint(tmp_path, 50)
+    checkpoint(tmp_path, 100, skip=("optimizer.pt", "scheduler.pt", "rng_state.pth"))
+    checkpoint(tmp_path, 150, skip=("rng_state.pth",))
+    checkpoint(tmp_path, 200, skip=("adapter_config.json",))
+    assert checkpoints.latest_checkpoint(tmp_path).name == "checkpoint-50"
+    said = capsys.readouterr().out
+    assert "missing optimizer.pt, scheduler.pt, rng_state.pth" in said and "missing rng_state.pth" in said
+    assert "missing adapter_config.json" in said
+
+
+def test_a_training_state_cut_short_or_not_written_by_torch_is_refused(tmp_path):
+    """A crash can leave optimizer.pt short or zero-filled beside a whole trainer_state.json;
+    the resume then failed while loading it, on every retry."""
+    whole = archive()
+    for step, data in ((100, whole[:-30]), (150, bytes(len(whole))), (200, b"")):
+        d = checkpoint(tmp_path, step)
+        (d / "optimizer.pt").write_bytes(data)
+        assert checkpoints.checkpoint_problem(d) == "optimizer.pt is not a whole torch.save archive"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/other", b"x")
+    d = checkpoint(tmp_path, 250)
+    (d / "scheduler.pt").write_bytes(buf.getvalue())
+    assert checkpoints.checkpoint_problem(d) == "scheduler.pt holds no data.pkl"
+    d = checkpoint(tmp_path, 300)
+    (d / "adapter_config.json").write_text("{")
+    assert checkpoints.checkpoint_problem(d) == "adapter_config.json does not parse"
+    assert checkpoints.latest_checkpoint(tmp_path, say=lambda line: None) is None
 
 
 def test_a_fresh_start_puts_an_earlier_runs_checkpoints_out_of_reach(tmp_path):

@@ -12,6 +12,15 @@ counts only when its last file exists, parses, and names the step its folder
 does, and when its adapter is a whole safetensors file: the header reads, and
 the file is as long as the header says its tensors are.
 
+The training state counts too. Given a checkpoint without optimizer.pt or
+scheduler.pt, transformers resumes at the recorded step with a fresh optimizer
+and a schedule started over, and without rng_state.pth it draws new random
+numbers; it says so at most in an info line. Every trainer here saves all three
+(one process, no DeepSpeed, no `save_only_model`), so a checkpoint without them
+was not written whole. Each is a torch.save zip archive whose index sits at the
+end of the file, so one cut short or zero-filled by a crash has no index and is
+refused here, not when the resume loads it, again on every retry.
+
 The shell drivers used to decide between `--resume` and a fresh start by
 looking for two file names. That is a weaker test than the trainer's, so a
 driver could pass `--resume` for a checkpoint the trainer then refused, again
@@ -27,8 +36,12 @@ import json
 import pathlib
 import sys
 import time
+import zipfile
 
-CHECKPOINT_COMPLETE = ("trainer_state.json", "adapter_model.safetensors")
+# What a resume needs: the adapter and its config, the optimizer, the learning-rate
+# schedule and the random state, and trainer_state.json, written last.
+TRAINING_STATE = ("optimizer.pt", "scheduler.pt", "rng_state.pth")
+CHECKPOINT_COMPLETE = ("trainer_state.json", "adapter_model.safetensors", "adapter_config.json") + TRAINING_STATE
 
 
 def checkpoint_step(path) -> int:
@@ -56,6 +69,20 @@ def adapter_problem(path):
     return None
 
 
+def archive_problem(path):
+    """Why a file torch.save wrote is not whole, or None if it is: its zip index reads
+    and names the pickle torch.save puts in every archive."""
+    path = pathlib.Path(path)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return "%s is not a whole torch.save archive" % path.name
+    if not any(name.rsplit("/", 1)[-1] == "data.pkl" for name in names):
+        return "%s holds no data.pkl" % path.name
+    return None
+
+
 def checkpoint_problem(path):
     """Why `checkpoint-<step>/` cannot be resumed from, or None if it can."""
     path = pathlib.Path(path)
@@ -69,6 +96,14 @@ def checkpoint_problem(path):
         return "trainer_state.json does not parse"
     if step != checkpoint_step(path):
         return "trainer_state.json is for step %s" % step
+    try:
+        json.loads((path / "adapter_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "adapter_config.json does not parse"
+    for name in TRAINING_STATE:
+        problem = archive_problem(path / name)
+        if problem:
+            return problem
     return adapter_problem(path / "adapter_model.safetensors")
 
 

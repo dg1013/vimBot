@@ -28,10 +28,26 @@ def safetensors(payload=b"\0\0\0\0"):
     return len(head).to_bytes(8, "little") + head + payload
 
 
+def torch_archive():
+    """A whole zip archive laid out the way torch.save writes one (made-up contents)."""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", b"made-up")
+    return buf.getvalue()
+
+
 def sh_checkpoint(path):
-    """Shell lines that write a checkpoint the trainers accept."""
-    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
-            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
+    """Shell lines that write a checkpoint the trainers accept: the adapter, its config and
+    the training state, then trainer_state.json, the file transformers writes last."""
+    esc = lambda data: "".join("\\x%02x" % b for b in data)          # noqa: E731
+    lines = ["printf '%%b' '%s' > %s/adapter_model.safetensors" % (esc(safetensors()), path),
+             "echo '{}' > %s/adapter_config.json" % path]
+    lines += ["printf '%%b' '%s' > %s/%s" % (esc(torch_archive()), path, name)
+              for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth")]
+    lines.append("echo '{\"global_step\": %d}' > %s/trainer_state.json" % (int(path.split("-")[-1]), path))
+    return "\n".join(lines)
 LOCAL = ((REPO / "data" / "splits" / "val.jsonl").exists()
          and (REPO / "runs" / "qwen3.5-4b-sft-gated-s42" / "checkpoint-818").exists())
 local_only = pytest.mark.skipif(not LOCAL, reason="the splits and the 2026-11-23 rounds are local-only")
@@ -85,7 +101,9 @@ def fake_round(root, seed, final=ADAPTER_818, best=b"adapter-best"):
         (d / sub).mkdir(parents=True)
     (d / "checkpoint-818" / "trainer_state.json").write_text('{"global_step": 818}')
     (d / "checkpoint-818" / "adapter_model.safetensors").write_bytes(ADAPTER_818)
-    (d / "checkpoint-818" / "optimizer.pt").write_bytes(b"adam")
+    (d / "checkpoint-818" / "adapter_config.json").write_text("{}")
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
+        (d / "checkpoint-818" / name).write_bytes(torch_archive())
     (d / "checkpoint-800" / "trainer_state.json").write_text('{"global_step": 800}')
     (d / "final" / "adapter_model.safetensors").write_bytes(final)
     (d / "best" / "adapter_model.safetensors").write_bytes(best)
@@ -146,7 +164,7 @@ def test_the_driver_never_uses_a_bare_wait_and_holds_one_lock():
 
 
 def test_seed_state_copies_the_resume_state_and_checks_it_byte_for_byte(tmp_path):
-    fake_round(tmp_path, 42)
+    src = fake_round(tmp_path, 42)
     fake_round(tmp_path, 7, final=b"not the checkpoint")                 # a copy that cannot match
     (tmp_path / "kept").mkdir()
     (tmp_path / "kept" / "marker").write_text("x")
@@ -159,7 +177,8 @@ seed_state 42 kept; echo $? > kept_rc
     assert (tmp_path / "ok_rc").read_text() == "0\n"
     dst = tmp_path / "dst"
     assert sorted(p.name for p in dst.iterdir()) == sorted(STATE + ("best", "checkpoint-818", "seeded_from.json"))
-    assert (dst / "checkpoint-818" / "optimizer.pt").read_bytes() == b"adam"          # the whole resume state
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):                    # the whole resume state
+        assert (dst / "checkpoint-818" / name).read_bytes() == (src / "checkpoint-818" / name).read_bytes()
     rec = json.loads((dst / "seeded_from.json").read_text())
     assert rec["step"] == 818 and rec["source"] == "runs/qwen3.5-4b-sft-gated-s42"
     assert rec["checkpoint_sha256"] == hashlib.sha256(ADAPTER_818).hexdigest()

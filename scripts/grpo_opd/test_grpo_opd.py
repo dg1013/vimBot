@@ -18,10 +18,26 @@ def safetensors(payload=b"\0\0\0\0"):
     return len(head).to_bytes(8, "little") + head + payload
 
 
+def torch_archive():
+    """A whole zip archive laid out the way torch.save writes one (made-up contents)."""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", b"made-up")
+    return buf.getvalue()
+
+
 def sh_checkpoint(path):
-    """Shell lines that write a checkpoint the trainers accept."""
-    return ("echo '{\"global_step\": %d}' > %s/trainer_state.json\nprintf '%%b' '%s' > %s/adapter_model.safetensors"
-            % (int(path.split("-")[-1]), path, "".join("\\x%02x" % b for b in safetensors()), path))
+    """Shell lines that write a checkpoint the trainers accept: the adapter, its config and
+    the training state, then trainer_state.json, the file transformers writes last."""
+    esc = lambda data: "".join("\\x%02x" % b for b in data)          # noqa: E731
+    lines = ["printf '%%b' '%s' > %s/adapter_model.safetensors" % (esc(safetensors()), path),
+             "echo '{}' > %s/adapter_config.json" % path]
+    lines += ["printf '%%b' '%s' > %s/%s" % (esc(torch_archive()), path, name)
+              for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth")]
+    lines.append("echo '{\"global_step\": %d}' > %s/trainer_state.json" % (int(path.split("-")[-1]), path))
+    return "\n".join(lines)
 LOCAL = (REPO / "data" / "splits" / "train.jsonl").exists()
 local_only = pytest.mark.skipif(not LOCAL, reason="the splits are local-only")
 

@@ -6,9 +6,11 @@ the folder's step, an adapter that is whole), so on a checkpoint torn in the
 write a driver chose `--resume` again and again, and the trainer refused it
 each time. Both now go through `scripts/checkpoints.py`.
 """
+import io
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -31,11 +33,18 @@ def test_the_test_a_driver_runs_says_no_to_a_checkpoint_the_trainer_would_refuse
     head = json.dumps({"w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}).encode()
     whole = len(head).to_bytes(8, "little") + head + bytes(4)
 
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", b"made-up")
+
     def checkpoint(step, state, adapter):
         d = tmp_path / ("checkpoint-%d" % step)
         d.mkdir()
         (d / "trainer_state.json").write_text(state)
         (d / "adapter_model.safetensors").write_bytes(adapter)
+        (d / "adapter_config.json").write_text("{}")
+        for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
+            (d / name).write_bytes(buf.getvalue())
         return d
 
     def latest():
