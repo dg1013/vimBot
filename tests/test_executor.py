@@ -96,10 +96,10 @@ def test_infinite_loop_hits_timeout():
     # expression context on 2026-08-18, so it no longer reaches vim. The
     # invariant under test is the hard wall clock, not the hanging command --
     # :sleep hangs just as well and is still in scope.
-    t0 = time.time()
+    t0 = time.monotonic()      # the wall clock can step back under a running test (WSL syncs it to the host)
     r = run_vim(BUF, "sleep 30", mode="ex", timeout=3)
     assert r["timeout"] is True
-    assert time.time() - t0 >= 2.5
+    assert time.monotonic() - t0 >= 2.5
 
 
 def test_vimscript_loop_is_screened_before_it_can_hang():

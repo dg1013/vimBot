@@ -371,9 +371,9 @@ def test_the_labeling_pass_is_paused_first_and_waited_for(tmp_path):
     proc = subprocess.Popen(marker.split())
     try:
         time.sleep(0.2)
-        t0 = time.time()
+        t0 = time.monotonic()      # not the wall clock, which can step back while the driver waits
         rc, got, root, label_dir = run_all(tmp_path, label_driver="^" + marker.replace(".", "\\."))
-        assert (label_dir / "PAUSE").exists() and time.time() - t0 >= 1.5 and got == ["a a", "b b", "c c"]
+        assert (label_dir / "PAUSE").exists() and time.monotonic() - t0 >= 1.5 and got == ["a a", "b b", "c c"]
         assert "labeling pass: paused" in (root / "all.txt").read_text()
     finally:
         proc.kill()

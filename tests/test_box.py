@@ -224,11 +224,11 @@ def test_a_planted_symlink_is_not_followed():
 
 
 def test_a_planted_fifo_does_not_hang_the_read():
-    t0 = time.time()
+    t0 = time.monotonic()
     _, after = _plant_over_the_buffer(
         f"rm -f {sandbox.WORK}/buffer.txt; mkfifo {sandbox.WORK}/buffer.txt")
     assert after is None
-    assert time.time() - t0 < 5
+    assert time.monotonic() - t0 < 5
 
 
 def test_read_back_refuses_what_it_should(tmp_path):
@@ -257,9 +257,9 @@ def test_nothing_outlives_a_timeout():
     finally:
         sandbox.remove_scratch(top)
     assert outcome.timed_out is True
-    deadline = time.time() + 2
+    deadline = time.monotonic() + 2
     alive = True
-    while alive and time.time() < deadline:
+    while alive and time.monotonic() < deadline:
         listing = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
         alive = any(tag in line and "ps -eo" not in line for line in listing.splitlines())
     assert not alive, "a process inside the box survived the timeout"
@@ -381,8 +381,8 @@ def test_a_vim_outside_the_box_is_refused(tmp_path):
 def test_a_dead_helper_is_replaced():
     first = sandbox._HELPER.pid()
     os.kill(first, signal.SIGKILL)
-    deadline = time.time() + 2
-    while sandbox._HELPER._proc.poll() is None and time.time() < deadline:
+    deadline = time.monotonic() + 2
+    while sandbox._HELPER._proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.01)
     assert run_vim("seed\n", "s/seed/x/")["buffer_after"] == "x\n"
     assert sandbox._HELPER.pid() != first
@@ -392,8 +392,8 @@ def test_a_helper_does_not_outlive_its_process():
     code = ("import sys; sys.path.insert(0, %r); import sandbox; print(sandbox._HELPER.pid(), flush=True); "
             "import os; os._exit(0)" % str(REPO / "src"))
     pid = int(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout)
-    deadline = time.time() + 2
-    while os.path.exists(f"/proc/{pid}") and time.time() < deadline:
+    deadline = time.monotonic() + 2
+    while os.path.exists(f"/proc/{pid}") and time.monotonic() < deadline:
         time.sleep(0.01)
     assert not os.path.exists(f"/proc/{pid}")
 
