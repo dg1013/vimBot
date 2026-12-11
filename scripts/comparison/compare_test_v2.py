@@ -86,6 +86,20 @@ def row_tokens(run_dir, ids):
             sum(comp[i]["prompt_tokens"] for i in ids) / len(ids))
 
 
+def dialogue_tokens(verdict):
+    """What the model generated in one ask-then-answer exchange: the question and the
+    answer after the reply. scripts/clarify/score.py already adds the question's tokens to
+    the answer's in `real.tokens`, so that figure is the whole exchange; adding
+    `question_tokens` to it again counted every question twice."""
+    return verdict["real"].get("tokens") or 0
+
+
+def asking_tokens(first_turn, dialogue, asks, ids):
+    """Mean generated tokens per request for a policy that spends `first_turn` on every row
+    and an exchange (`dialogue[i]`, from `dialogue_tokens`) on each row where `asks(i)`."""
+    return first_turn + sum(dialogue[i] for i in ids if asks(i)) / len(ids)
+
+
 def majority_by_result(probe_rows, cases):
     """Per case: does the most common RESULT among the samples equal the gold?
     (The rule buckets by what each command does, so it needs the sandbox; as a
@@ -229,28 +243,29 @@ def build(cases):
     verd = {r["id"]: r for r in load_jsonl(RUNS / "clarify_2026-10-07" / "test" / "verdicts_served.jsonl")}
     rule = json.loads((RUNS / "sample_rule_2026-10-09" / "test" / "report.json").read_text())
     asks = {i: rule[i]["top_share"] * 8 <= 5 for i in ids}
-    dial_tok = {i: verd[i]["question_tokens"] + (verd[i]["real"].get("tokens") or 0) for i in ids}
+    dial_tok = {i: dialogue_tokens(verd[i]) for i in ids}
     real = {i: int(bool(verd[i]["real"]["match"])) for i in ids}
     direct = {i: int(bool(verd[i]["direct"]["match"])) for i in ids}
     ask_rate = 100 * sum(asks.values()) / len(ids)
     qgroup = "E. The served adapter + a clarifying question (simulated user)"
     add("always-ask", "always ask, then answer", qgroup, real, gens=1, sandbox="no", asks=100.0, extra="user turn",
-        deploy="possible", gen_tokens=sum(dial_tok.values()) / len(ids), prompt_tokens=None, latency="—")
+        deploy="possible", gen_tokens=asking_tokens(0.0, dial_tok, lambda i: True, ids), prompt_tokens=None,
+        latency="—")
     add("sample-rule", "ask when ≤ 5 of 8 sampled results agree (the deployed round trip)", qgroup,
         {i: real[i] if asks[i] else direct[i] for i in ids}, gens=9, sandbox="ask decision", asks=ask_rate,
         extra="user turn", deploy="served (MCP)", latency="0.54 s",
-        gen_tokens=greedy_tok + mean_samp + sum(dial_tok[i] for i in ids if asks[i]) / len(ids), prompt_tokens=None)
+        gen_tokens=asking_tokens(greedy_tok + mean_samp, dial_tok, asks.get, ids), prompt_tokens=None)
     pick4, best4 = scores["4b"]
     add("rule+verifier-4b", "the sample rule; where it does not ask, the 4B verifier picks", qgroup,
         {i: real[i] if asks[i] else pick4[i] for i in ids}, gens=8, sandbox="ask decision", asks=ask_rate,
         extra="user turn + verifier", deploy="possible", latency="—",
-        gen_tokens=mean_samp + sum(dial_tok[i] for i in ids if asks[i]) / len(ids), prompt_tokens=None)
+        gen_tokens=asking_tokens(mean_samp, dial_tok, asks.get, ids), prompt_tokens=None)
     order = sorted(ids, key=lambda i: (best4[i], i))
     vask = set(order[:round(0.20 * len(ids))])
     add("verifier-ask-20", "ask on the 20% of rows the 4B verifier doubts most; else its pick", qgroup,
         {i: real[i] if i in vask else pick4[i] for i in ids}, gens=8, sandbox="no", asks=20.0,
         extra="user turn + verifier", deploy="possible", latency="—",
-        gen_tokens=mean_samp + sum(dial_tok[i] for i in vask) / len(ids), prompt_tokens=None,
+        gen_tokens=asking_tokens(mean_samp, dial_tok, vask.__contains__, ids), prompt_tokens=None,
         note="the pre-registered 20% point of a curve")
 
     # ---- ceilings: need the answer key, not deployable

@@ -54,3 +54,29 @@ def test_a_rows_tokens_come_from_its_own_run_or_stay_blank(tmp_path):
         json.dumps({"id": i, "output_tokens": n, "prompt_tokens": 120}) + "\n" for i, n in (("a", 20), ("b", 26))))
     assert C.row_tokens(run, ["a", "b"]) == (23.0, 120.0)
     assert C.row_tokens(tmp_path / "exec-log-only", ["a", "b"]) == (None, None)
+
+
+def test_a_question_is_counted_once_in_every_asking_policy():
+    """`real.tokens` already holds the question's tokens. The comparison added
+    `question_tokens` again, so a policy that always asks read 57.5 generated tokens per
+    request where it spent 36.8, and every policy that asks some of the time was inflated
+    on the rows it asked."""
+    verdicts = {"a": {"question_tokens": 20, "real": {"tokens": 36}},     # 16 for the answer + 20
+                "b": {"question_tokens": 10, "real": {"tokens": 25}},
+                "c": {"question_tokens": 12, "real": {"tokens": None}}}  # no answer after the reply
+    dialogue = {i: C.dialogue_tokens(v) for i, v in verdicts.items()}
+    assert dialogue == {"a": 36, "b": 25, "c": 0}
+    ids = ["a", "b", "c"]
+    assert C.asking_tokens(0.0, dialogue, lambda i: True, ids) == (36 + 25 + 0) / 3          # always ask
+    asks = {"a": True, "b": False, "c": False}
+    assert C.asking_tokens(12.0, dialogue, asks.get, ids) == 12.0 + 36 / 3                  # ask where unsure
+    assert C.asking_tokens(12.0, dialogue, lambda i: False, ids) == 12.0
+    src = (HERE / "compare_test_v2.py").read_text(encoding="utf-8")
+    assert src.count("asking_tokens(") == 5 and '["question_tokens"]' not in src
+
+
+def test_the_scorer_still_counts_the_question_inside_real_tokens():
+    """The comparison relies on this: if the scorer stops adding the question, it has to
+    add it back."""
+    score = (HERE.parent / "clarify" / "score.py").read_text(encoding="utf-8")
+    assert '"tokens": a["output_tokens"] + (q_tokens if cond in ("placebo", "real") else 0),' in score
