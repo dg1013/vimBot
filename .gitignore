@@ -18,9 +18,21 @@ exports/cache/
 # Run outputs: predictions, transcripts, logs, rollouts, adapters (~40 GB).
 runs/
 
-# Local notes and personal working files: every markdown file except the
-# root README.md stays off GitHub.
+# Local notes and personal working files: every markdown file stays off
+# GitHub except the root README.md and the folder pages listed below. Each
+# page is listed by its exact path, because other folders keep local notes
+# under the same file name.
 *.md
 !/README.md
+!/scripts/README.md
+!/scripts/clarify/README.md
+!/scripts/grpo_discount/README.md
+!/scripts/qlora27b/README.md
+!/scripts/reranker/README.md
+!/scripts/retrieval/README.md
+!/scripts/sandbox_containment/README.md
+!/scripts/serve/README.md
+!/scripts/serve27b/README.md
+!/scripts/serve_pooled/README.md
 .claude/
 myScripts/

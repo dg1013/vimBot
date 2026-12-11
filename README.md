@@ -120,7 +120,9 @@ Allowed to ask one question when its own sampled answers disagree, the 4B solved
 
 The fine-tuned 27B under the same rule read 70.0% against 67.8%, at 4.21 s to
 its first response. That gain is clear over 724 held-out rows (+3.1 points, 95%
-interval +0.8 to +5.5) and inconclusive on the test set alone.
+interval +0.8 to +5.5) and inconclusive on the test set alone. The protocol,
+the simulated user and the controls are in
+[`scripts/clarify/`](scripts/clarify).
 
 ## Two decisions
 
@@ -146,7 +148,8 @@ then matched it with a single answer. Timed side by side (the three rows above):
 
 By the rule written down before the run, that makes the 27B's single answer the
 better system to deploy on one card. Putting the 27B into the pool was tried as
-well, and added nothing measurable to the 27B alone.
+well, and added nothing measurable to the 27B alone. The whole comparison is in
+[`scripts/serve27b/`](scripts/serve27b).
 
 The 4B keeps a place. It answers in 0.17 s at about a seventh of the 27B's cost
 per solved task, and it is the model the tool server in this repository serves.
@@ -308,12 +311,14 @@ Unless a line says otherwise, the numbers are on the 429-task test set.
    rounds take 207 to 233 (+6.1 points, 95% interval +1.6 to +10.5). Every RL
    experiment after that was inconclusive or worse on its main comparison: two
    other reward shapes, harder prompt mixes, larger sample groups and other
-   starting points. RL on this model ended there.
+   starting points. RL on this model ended there. One of those experiments
+   is written up in [`scripts/grpo_discount/`](scripts/grpo_discount).
 3. **A bigger model beats cleverer methods on a small one.** One recipe gives
    27.0 / 34.1 / 44.4 / 48.3% on validation for the 0.8B / 2B / 4B / 9B models.
    The 27B was fine-tuned with QLoRA inside the 24 GB card, at a peak of
    17.9 GiB and in 4.4 hours. From that single run it solves 67.8% of the test
-   set, 13 points above the served 4B.
+   set, 13 points above the served 4B. How it fits is in
+   [`scripts/qlora27b/`](scripts/qlora27b).
 4. **More data still pays.** Training on 25%, 50% and 100% of the data gives +8.2
    validation points per doubling (95% interval +5.4 to +10.8). A follow-up that
    added 926 new prompts for one category gained only +1.0 there, because the new
@@ -324,19 +329,22 @@ Unless a line says otherwise, the numbers are on the 429-task test set.
    one clarifying question. With simulated replies that takes 54.3% to 59.7%
    while asking on 40% of requests, and the threshold was fixed on validation
    before any test sample was drawn. With a reply that says nothing it reaches
-   57.1%.
+   57.1%. The rule as it is served is in [`scripts/serve/`](scripts/serve).
 6. **A learned reranker picks better than a vote, and it is the limit.** A
    second adapter, trained on samples the executor had labeled, reads each
    candidate command and judges whether it would make the requested edit. Over
    eight samples that takes 54.3% to 59.9% (p = 0.001), where a majority vote
    gives 56.2%. With samples pooled from the 4B and the 9B it reaches 65.9%. At
    128 samples per model a correct command is among the candidates for 89.0% of
-   tasks, but the pick does not improve.
+   tasks, but the pick does not improve. See
+   [`scripts/reranker/`](scripts/reranker) and
+   [`scripts/serve_pooled/`](scripts/serve_pooled).
 7. **Retrieval is not a substitute for training.** Giving the 4B as released its
    five most similar training examples (BM25 keyword retrieval) lifts it from
    13.8% to 34.0%, half of the gap to the fine-tuned model. Five random examples
    lower it to 10.0%. Added to the fine-tuned model, retrieval changes nothing
-   measurable (−1.9, inconclusive).
+   measurable (−1.9, inconclusive). The control and the leakage check are in
+   [`scripts/retrieval/`](scripts/retrieval).
 8. **Distilling the 27B into the 4B was inconclusive, three ways.** Soft
    targets, on-policy distillation, and training on the 27B's written reasoning
    each failed to separate from their baseline.
@@ -349,7 +357,8 @@ Unless a line says otherwise, the numbers are on the 429-task test set.
     near-empty filesystem, no network and a 57-syscall allowlist. On the
     development machine that design held through 188,727 consecutive calls at
     about 420 per second with no failed start, for about 3 ms of overhead per
-    call.
+    call. The design, and what was rejected, are in
+    [`scripts/sandbox_containment/`](scripts/sandbox_containment).
 
 ## What is built and what is not
 
@@ -461,6 +470,10 @@ exports/             builds one spreadsheet of every dataset and run (needs the 
 `sandbox_containment/` are tested from `tests/` instead, and `never_review/`
 holds one helper module.
 
+[`scripts/`](scripts) opens on a page that finds the code behind a question,
+and nine of the folders have a page of their own. Their names are links in
+the index below.
+
 <details>
 <summary><b>The experiment folders under <code>scripts/</code>, by question</b></summary>
 
@@ -472,7 +485,7 @@ holds one helper module.
 | `cliff_sft/` | Can supervised training teach the prompts RL never solves? | Learned 62% of them and lost 11 points on 250 validation rows; rejected |
 | `cliff_recheck/`, `nearcliff_grpo/` | Do larger sample groups help on prompts solved only rarely? | The trained prompts improved and held-out accuracy fell; not kept |
 | `grpo_opd/` | RL on top of a distilled starting point | Inconclusive |
-| `grpo_discount/`, `grpo_penalty/` | Two other reward shapes: less credit for easy matches, a penalty when every sample is wrong | All six readings inconclusive |
+| [`grpo_discount/`](scripts/grpo_discount), `grpo_penalty/` | Two other reward shapes: less credit for easy matches, a penalty when every sample is wrong | All six readings inconclusive |
 | `grpo_sft_gated/`, `grpo_sft_gated_2ep/` | One and two difficulty-gated rounds straight from the SFT adapter | One round loses to the served model (−4.7); two rounds are inconclusive against it |
 
 **Sampling, picking and ceilings**
@@ -480,10 +493,10 @@ holds one helper module.
 | Folder | Question | Outcome |
 |---|---|---|
 | `ceiling/` | Can the model solve a task at all, given many samples? | At 128 samples a correct command exists for 78.1% of test tasks (4B) and 83.7% (9B) |
-| `reranker/` | Can a learned reranker pick the right sample? | 54.3% to 59.9% |
+| [`reranker/`](scripts/reranker) | Can a learned reranker pick the right sample? | 54.3% to 59.9% |
 | `methods_9b/` | Do the best methods carry over to the 9B? | The reranker does (+5.4); asking does not |
-| `serve_pooled/` | The pooled pick served on one card, priced at each sample count | 4 samples per model equals 8, at 29% less GPU time |
-| `retrieval/`, `pick_examples/` | Retrieved examples in the prompt, against fine-tuning | Half of the fine-tuning gain with no training; nothing on top of it |
+| [`serve_pooled/`](scripts/serve_pooled) | The pooled pick served on one card, priced at each sample count | 4 samples per model equals 8, at 29% less GPU time |
+| [`retrieval/`](scripts/retrieval), `pick_examples/` | Retrieved examples in the prompt, against fine-tuning | Half of the fine-tuning gain with no training; nothing on top of it |
 | `data_scaling/`, `global_additions/` | Is more data worth authoring? | +8.2 points per doubling; one targeted batch gained +1.0 |
 | `comparison/`, `compare27b/`, `error_analysis/`, `remeasure/` | Reports that rebuild per-task outcomes from recorded runs | No training; they read what earlier runs saved |
 
@@ -491,7 +504,7 @@ holds one helper module.
 
 | Folder | Question | Outcome |
 |---|---|---|
-| `clarify/` | Does a clarifying question help at all? Holds the protocol and the simulated user. | The base for every asking experiment |
+| [`clarify/`](scripts/clarify) | Does a clarifying question help at all? Holds the protocol and the simulated user. | The base for every asking experiment |
 | `ask_sft/`, `ask_grpo/` | Can the decision to ask be trained? | Both trained versions lost validation accuracy; rejected |
 | `readings/` | List the instruction's possible readings before asking; then, ask when the sampled answers disagree | The 4B cannot list readings, so that did not help; the sample rule is the one served: +5.4 points with simulated replies |
 | `ask_pick/` | Sample again after the reply; a probe on the hidden state as the trigger | Neither changed the best policy |
@@ -503,8 +516,8 @@ holds one helper module.
 | Folder | Question | Outcome |
 |---|---|---|
 | `teacher27b/` | How good is the 27B with prompting alone? | On validation, 29.5% as released and 54.5% with 8 retrieved examples |
-| `qlora27b/` | Can a 27B be fine-tuned on 24 GB? | Yes: 17.9 GiB peak, 4.4 hours, 61.8% on validation |
-| `serve27b/` | Served cost, and the 27B in a pool with the smaller models | 67.8% on test as served; its one answer matches the pool at lower cost, and the pool adds nothing to it |
+| [`qlora27b/`](scripts/qlora27b) | Can a 27B be fine-tuned on 24 GB? | Yes: 17.9 GiB peak, 4.4 hours, 61.8% on validation |
+| [`serve27b/`](scripts/serve27b) | Served cost, and the 27B in a pool with the smaller models | 67.8% on test as served; its one answer matches the pool at lower cost, and the pool adds nothing to it |
 | `retr27b/`, `sys4b/`, `vtime4b/` | Retrieved examples and the asking rule on the 27B, then the same systems on the 4B | The fine-tuned 27B with 8 examples and the rule reads 74.1%, the highest figure measured, at 10 s to a first response; every 4B system sits about 10 to 25 points under the 27B's |
 | `distill_targets/`, `distill_followup/` | Fine-tune on answers distilled from five trained models | +6.8 at one seed, not replicated at a second |
 | `teacher_probs/`, `kd27b/`, `opd27b/` | Distill the 27B into the 4B: soft targets and on-policy | Both inconclusive |
@@ -514,8 +527,8 @@ holds one helper module.
 
 | Folder | What it holds |
 |---|---|
-| `serve/` | The vLLM launcher, the adapter merge, the round trip, the MCP server, and the latency and parity measurements |
-| `sandbox_containment/` | The attack program that tests the box from inside, and `replay.py`, which re-checks every verdict after a Vim, C library or kernel upgrade |
+| [`serve/`](scripts/serve) | The vLLM launcher, the adapter merge, the round trip, the MCP server, and the latency and parity measurements |
+| [`sandbox_containment/`](scripts/sandbox_containment) | The attack program that tests the box from inside, and `replay.py`, which re-checks every verdict after a Vim, C library or kernel upgrade |
 
 </details>
 
