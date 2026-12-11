@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run every test suite in the repo, each in its own pytest process.
 
-The suites are `tests/` and each folder under `scripts/` that holds test files.
-They do not run as one pytest session: experiment folders reuse module names
-(two `test_serve.py`, several `report.py` that a test imports by its bare
-name), and collected together one folder's module stands in for another's.
-One process per suite gives each its own modules, as its tests are written
-to run.
+The suites are `tests/` and each folder under `scripts/`, at any depth and
+`scripts/` itself included, that holds test files of its own. They do not run
+as one pytest session: experiment folders reuse module names (two
+`test_serve.py`, several `report.py` that a test imports by its bare name),
+and collected together one folder's module stands in for another's. One
+process per suite gives each its own modules, as its tests are written to run.
+A folder's suite is its own test files, not its subfolders', which are suites
+of their own, so every file runs once.
 
 The GPU is hidden from the tests (they are model-free) unless
 CUDA_VISIBLE_DEVICES is already set. Exit status 0 when every suite passes,
@@ -30,11 +32,34 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 COUNTS = ("passed", "failed", "skipped", "errors", "error", "xfailed", "xpassed", "deselected")
 
 
+PATTERNS = ("test_*.py", "*_test.py")        # the files pytest collects by default
+
+
+def own_tests(folder):
+    """The test files directly in `folder`, not in its subfolders."""
+    return sorted({p for pattern in PATTERNS for p in pathlib.Path(folder).glob(pattern) if p.is_file()})
+
+
 def discover(repo=REPO):
-    """`tests/`, then every folder under `scripts/` with a test_*.py, sorted."""
+    """`tests/`, then every folder under `scripts/` that holds test files of its own, at any
+    depth, sorted."""
     suites = ["tests"] if (repo / "tests").is_dir() else []
-    folders = {p.parent for p in (repo / "scripts").glob("*/test_*.py")}
+    folders = {p.parent for pattern in PATTERNS for p in (repo / "scripts").rglob(pattern)
+               if p.is_file() and "__pycache__" not in p.parts}
     return suites + sorted(str(f.relative_to(repo)) for f in folders)
+
+
+def targets(suite, repo=REPO):
+    """What a suite's pytest process is given. `tests/` is one session, as it was written to be.
+    Any other folder gives its own test files: its subfolders are suites of their own, so a
+    file in one would otherwise run twice. Anything else is passed as named."""
+    path = pathlib.Path(suite)
+    path = path if path.is_absolute() else repo / path
+    if path.is_dir() and path.resolve() != (repo / "tests").resolve():
+        files = own_tests(path)
+        if files:
+            return [str(f.relative_to(repo)) if f.is_relative_to(repo) else str(f) for f in files]
+    return [str(suite)]
 
 
 def counts(text):
@@ -47,11 +72,11 @@ def counts(text):
 
 
 def run(suite, env, repo=REPO):
-    t0 = time.time()
-    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", suite],
-                          cwd=repo, env=env, capture_output=True, text=True)
+    t0 = time.monotonic()
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE",
+                           *targets(suite, repo)], cwd=repo, env=env, capture_output=True, text=True)
     text = done.stdout + done.stderr
-    return {"suite": suite, "rc": done.returncode, "seconds": round(time.time() - t0, 1),
+    return {"suite": suite, "rc": done.returncode, "seconds": round(time.monotonic() - t0, 1),
             "ok": done.returncode == 0, **counts(text), "output": text}
 
 

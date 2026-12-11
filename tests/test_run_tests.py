@@ -13,9 +13,31 @@ def test_the_suites_are_tests_then_every_scripts_folder_with_tests():
     suites = T.discover()
     assert suites[0] == "tests" and suites[1:] == sorted(suites[1:])
     for s in suites[1:]:
-        assert s.startswith("scripts/") and list((REPO / s).glob("test_*.py")), s
-    with_tests = {p.parent.name for p in (REPO / "scripts").glob("*/test_*.py")}
-    assert {s.split("/", 1)[1] for s in suites[1:]} == with_tests
+        assert (s == "scripts" or s.startswith("scripts/")) and T.own_tests(REPO / s), s
+    with_tests = {str(p.parent.relative_to(REPO)) for p in (REPO / "scripts").rglob("test_*.py")
+                  if "__pycache__" not in p.parts}
+    assert set(suites[1:]) == with_tests
+
+
+def test_suites_are_found_at_every_depth_and_each_file_runs_once(tmp_path):
+    """Only scripts/<folder>/test_*.py was found: a test beside the scripts, or two folders
+    down, never ran. Given as folders, a parent's suite would also run its subfolders' files,
+    which are suites of their own."""
+    import os
+    for rel in ("scripts/test_root.py", "scripts/tools/test_tools.py", "scripts/tools/nested/test_demo.py",
+                "scripts/tools/nested/deeper/demo_test.py", "tests/test_top.py"):
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("def test_%s():\n    pass\n" % f.stem)
+    (tmp_path / "scripts" / "notes").mkdir()                              # no tests of its own: no suite
+    (tmp_path / "scripts" / "notes" / "helper.py").write_text("x = 1\n")
+    suites = T.discover(tmp_path)
+    assert suites == ["tests", "scripts", "scripts/tools", "scripts/tools/nested", "scripts/tools/nested/deeper"]
+    assert T.targets("scripts/tools", tmp_path) == ["scripts/tools/test_tools.py"]
+    assert T.targets("tests", tmp_path) == ["tests"]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    results = [T.run(s, env, tmp_path) for s in suites]
+    assert all(r["ok"] for r in results) and [r.get("passed") for r in results] == [1, 1, 1, 1, 1]
 
 
 def test_counts_read_pytests_summary_line():
