@@ -12,15 +12,14 @@ executor's own 'nowrite' guard.
 WHAT THIS IS NOT: a boundary. It is a denylist over a language with
 abbreviations, dynamic evaluation, and modal parsing, so a determined
 adversary who controls the command string will eventually get past it. The
-real boundary is OS-level -- run generation and RL (reinforcement learning) workers in a container as
-an unprivileged user. Treat a bypass here as a bug worth
-fixing, not as a breach of a guarantee we claimed.
+boundary is the box vim runs in (src/sandbox.py). Treat a bypass here as a
+bug worth fixing, not as a breach of a guarantee we claimed.
 
 Known deliberate imprecision, in the safe direction:
   - In keys mode every ':' begins a candidate ex fragment, even one typed as
-    literal text (e.g. "oemail: x<Esc>"). Such a command is rejected rather
-    than risk missing a real ':w'. No case in the current dataset has a ':'
-    in a keys command.
+    literal text (e.g. "oemail: x<Esc>"). Such a command is rejected when
+    what follows reads as a damaging command, rather than risk missing a
+    real ':w'.
   - '@' anywhere in a keys command is rejected (macro playback), which also
     rejects a literal '@' typed into a buffer.
 

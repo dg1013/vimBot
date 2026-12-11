@@ -18,7 +18,7 @@
 [executor]
 # Wall-clock seconds allowed per vim run before the process is killed.
 # Raise on slow hardware or in a loaded container; lower to fail fast.
-# timeout = 50.0
+# timeout = 5.0
 
 # Which vim binary to invoke. It has to live under /usr, the only program
 # directory inside the box, and must be real vim, not vim-tiny. The default is

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The 12 h stop for the two-epoch continuations, kept from outside the trainer.
 
-The trainer's WallClockGuard projects a run's wall clock once, when the global step equals 10. A run resumed at
-step 818 never passes step 10, so neither continuation here gets that stop (found 2026-11-24, after the launch).
-This watcher makes the same kind of projection from each continuation's own resumed steps, every POLL seconds
-while the driver runs:
+When these runs were launched, the trainer's WallClockGuard projected a run's wall clock once, when the global step
+equaled 10. A run resumed at step 818 never passed step 10, so neither continuation here got that stop (found
+2026-11-24, after the launch). The guard now also probes a resumed run, ten steps after its start. This watcher
+makes the same kind of projection from each continuation's own resumed steps, every POLL seconds while the driver
+runs:
 
     the time this attempt has taken (from the driver's "attempt N: --resume" status line)
     + the steps left, at this attempt's pace so far (its evaluations' seconds taken out)

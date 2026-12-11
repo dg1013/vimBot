@@ -14,9 +14,8 @@ writes one question that decides between them. From there the dialogue is
 the clarify protocol's own (`protocol.turn2_messages`), so against the
 2026-10-06 experiment only two things change: when it asks, and what.
 
-Research only: real use never executes a command (the
-execution boundary), so a shipped version would have to decide without the
-sandbox.
+Research only. The served front end (scripts/serve/roundtrip.py) runs its own
+samples in the sandbox to decide whether to ask, and nothing more.
 
 Stdlib only.
 """

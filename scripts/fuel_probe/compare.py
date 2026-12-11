@@ -117,7 +117,7 @@ def report(run, models):
             row(label, load(path), "")
     lines += ["", "For an SFT-round-1 adapter the Qwen3.5-4B's only measurement is its first GRPO "
               "run: about 65% of prompt groups had mixed rewards at the start (35% unanimous), "
-              "56% unanimous by the end. Per-model breakdowns by category, tier and mode: "
+              "55% unanimous by the end. Per-model breakdowns by category, tier and mode: "
               "`difficulty_summary_<model>.md`."]
     (run / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))

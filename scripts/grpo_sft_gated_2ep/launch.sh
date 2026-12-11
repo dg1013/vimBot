@@ -22,7 +22,7 @@ exec 8>&-
 if [ -f "$RUN/PAUSE" ]; then rm -f "$RUN/PAUSE"; echo "pause request removed"; fi
 STEPS=${STEPS:-} setsid nohup bash -c 'if [ -z "$STEPS" ]; then unset STEPS; fi; exec bash scripts/grpo_sft_gated_2ep/run.sh' \
     > /dev/null 2>&1 < /dev/null &
-# The 12 h stop for the continuations: the trainer's own guard never fires on a resumed run (pace_guard.py). It
+# The 12 h stop for the continuations, made when the trainer's own guard missed a resumed run (pace_guard.py). It
 # waits for the driver, writes a continuation's STOP file if its projection passes PACE_MAX_HOURS, and exits with
 # the driver. After such a stop, relaunch with a higher PACE_MAX_HOURS.
 setsid nohup "$HOME/miniconda3/envs/vimBot/bin/python" scripts/grpo_sft_gated_2ep/pace_guard.py \

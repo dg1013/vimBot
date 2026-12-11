@@ -8,11 +8,10 @@ metrics get wrong.
 
 Usage:
     # Self-check: run every case's gold command (should be ~100%)
-    python3 src/evaluate.py --cases data/seed_cases.jsonl
+    python3 src/evaluate.py --cases cases.jsonl
 
     # Score model predictions
-    python3 src/evaluate.py --cases data/seed_cases.jsonl \
-                            --predictions runs/model_preds.jsonl
+    python3 src/evaluate.py --cases cases.jsonl --predictions preds.jsonl
 
     # ... and keep what vim actually did, one row per case
     python3 src/evaluate.py --cases data/splits/test.jsonl \
@@ -275,7 +274,7 @@ def write_exec_log(path: str, cases: list[dict], scored: dict) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--cases", default="data/seed_cases.jsonl")
+    ap.add_argument("--cases", required=True, help="JSONL of cases, in the schema above")
     ap.add_argument("--predictions", default=None,
                     help="JSONL of model predictions; omit for gold self-check")
     ap.add_argument("--vim", default=VIM_BIN, help="vim binary to use")
