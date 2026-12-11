@@ -49,7 +49,10 @@ What changes:
   visited, so a regression is seen and pulls the prompt back), and from the
   cliff at `--cliff-frac` (a prompt the policy has grown into is noticed;
   GRESO's "skip with a probability, never with certainty"). Frontier prompts
-  are served in shuffled passes, each once per pass.
+  are served in shuffled passes, each once per pass. The planner's state (its
+  random generator, the passes, the epoch's draws) rides in every checkpoint's
+  trainer_state.json, and `--resume` puts it back, so a resumed run draws the
+  prompts an uninterrupted one would.
 * A `GateRefresh` callback rebuilds the pools from the book every
   `--refresh-every` steps (default: the eval cadence), keeping the unvisited
   remainder of the current pass. The dataloader draws one chunk ahead of the
@@ -63,9 +66,10 @@ What changes:
   now a budget of gated rollouts rather than one visit per prompt.
 
 Not changed: the reward, the advantage scaling, the loss, the learning rate,
-the evaluation and selection, the pause/resume path, the artifacts. One new
-artifact, `difficulty_log.jsonl`; one new section, `gating`, in
-`train_config.json`; four new metrics, `gate/{frontier,known,cliff,unprobed}`.
+the evaluation and selection, the pause/resume path (beyond the sampler's
+state), the artifacts. One new artifact, `difficulty_log.jsonl`; one new
+section, `gating`, in `train_config.json`; four new metrics,
+`gate/{frontier,known,cliff,unprobed}`.
 
 Usage (the additions; everything from the original still applies):
     python scripts/train_grpo_gated.py --model qwen3.5-4b --wandb \
@@ -226,16 +230,16 @@ REPO = pathlib.Path(__file__).resolve().parents[2]   # [discount] one folder dee
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # [discount]
-from evaluate import load_jsonl, score                       # noqa: E402
+from evaluate import load_jsonl, load_jsonl_set, score       # noqa: E402
 from prompt import messages_for_case, parse_output           # noqa: E402
 from baseline import (base_quant_name, load_base, load_registry,   # noqa: E402
                       resolve_base_quant, wandb_mode, write_base_marker)
 from train_sft import (SUBSET_SEED, chosen_adapter, full_val_eval,   # noqa: E402
                        inference_mode, limited, make_callbacks, refuse_to_replace,
-                       stack_versions, stratified_subset)
+                       retire_summary, stack_versions, stratified_subset)
 from difficulty import (DEFAULT_ANCHOR_FRAC, DEFAULT_CLIFF_FRAC,     # noqa: E402  [gated]
                         DEFAULT_POOL, ChunkPlanner, DifficultyBook,
-                        merge_unprobed, trim_log)
+                        make_gate_state, merge_unprobed, saved_gate_state, trim_log)
 from discount import discount_rewards                            # noqa: E402  [discount]
 
 # The reward table. The states are ordered from "no answer" to "right
@@ -463,8 +467,7 @@ def gated_sampler_class():
             self.repeat_count = repeat_count
 
         def __iter__(self):
-            for _ in range(self.num_samples // self.batch_size):
-                chunk = self.planner.chunk()
+            for chunk in self.planner.epoch_chunks(self.num_samples // self.batch_size):
                 for _ in range(self.repeat_count):
                     for index in chunk:
                         for _ in range(self.mini_repeat_count):
@@ -831,9 +834,11 @@ def main() -> int:
         # reads, and must not cancel a stop that someone has asked for.
         for stale in (STOP_FILE, PAUSED_MARKER):
             (out_dir / stale).unlink(missing_ok=True)
+        retired = retire_summary(out_dir, "grpo_val.json")
+        if retired is not None:
+            print("an earlier run's grpo_val.json is now %s: this run writes its own" % retired.name, flush=True)
 
-    train_cases = load_jsonl(args.train)
-    val_cases = load_jsonl(args.val)
+    train_cases, val_cases = load_jsonl_set(args.train, args.val)    # one version of the split files
     if args.limit:
         train_cases = train_cases[:args.limit]
     subset = stratified_subset(val_cases, args.eval_subset)
@@ -1000,10 +1005,31 @@ def main() -> int:
     pauser.install_signal_handlers()
     trainer.add_callback(pauser)
     gate = None                                                     # [gated]
+    sampler_state = None
     if planner is not None:
         gate = make_gate_refresh(TrainerCallback, book, planner, refresh_every, args.unprobed,
                                  wandb_run=wandb_run)
         trainer.add_callback(gate)
+        # [gated] The planner's state rides in every checkpoint's trainer_state.json, so a
+        # resume draws the prompts the run it continues would have drawn.
+        saved = saved_gate_state(resume_from) if resume_from is not None else None
+        if saved is not None:
+            try:
+                planner.load_state_dict(saved["planner"])
+            except ValueError as exc:
+                sys.exit("cannot resume from %s with these gate settings: %s" % (resume_from, exc))
+            gate.history[:] = saved["refreshes"]
+            sampler_state = "restored from %s" % resume_from.name
+        elif resume_from is not None:
+            sampler_state = "rebuilt: %s holds no sampler state" % resume_from.name
+            print("WARNING: %s was saved without the sampler's state, so the planner is rebuilt from the "
+                  "seed and the shelves of now, and draws other prompts than the run it continues would "
+                  "have. This run's later checkpoints carry no sampler state either." % resume_from.name,
+                  flush=True)
+        else:
+            sampler_state = "fresh start"
+        if resume_from is None or saved is not None:
+            trainer.add_callback(make_gate_state(TrainerCallback, planner, gate.history))
     if resume_from is not None:
         rows = evaluator.restore(checkpoint_step(resume_from))
         print("resuming from %s: %d evaluation rows kept, best so far %s%% at step %s"
@@ -1061,7 +1087,8 @@ def main() -> int:
                    "refresh_every": refresh_every,
                    "chunk_size": cfg.generation_batch_size // args.num_generations,
                    "initial_shelves": initial_shelves,
-                   "sampler": "RepeatSampler" if args.no_gate else "GatedSampler"},
+                   "sampler": "RepeatSampler" if args.no_gate else "GatedSampler",
+                   "sampler_state": sampler_state},
         "caps": {"limit": args.limit, "max_steps": args.max_steps if args.max_steps > 0 else None},
         "versions": dict(stack_versions(), trl=__import__("trl").__version__),
         "run": {"date": datetime.date.today().isoformat(), "host": platform.node(),

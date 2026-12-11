@@ -235,6 +235,75 @@ def test_planner_is_deterministic_under_a_seed():
     assert [a.chunk() for _ in range(10)] == [b.chunk() for _ in range(10)]
 
 
+def _planner(seed=9, pools=None):
+    return ChunkPlanner(pools or _pools(range(30), range(30, 40), range(40, 45)), batch_size=6,
+                        anchor_frac=0.2, cliff_frac=0.1, seed=seed, universe=range(60))
+
+
+def test_a_restored_state_draws_what_the_planner_it_came_from_draws_next():
+    """A resume rebuilt the planner from the seed and the shelves of the moment, so its
+    draws were never the ones the interrupted run would have made."""
+    a = _planner()
+    for n in range(7):
+        a.chunk()
+        if n == 3:
+            a.set_pools(_pools(range(5, 35), range(35, 45), range(45, 50)))
+    state = json.loads(json.dumps(a.state_dict()))             # it travels as JSON
+    b = _planner(seed=1234, pools=_pools(range(10)))           # another seed, other shelves
+    b.load_state_dict(state)
+    assert [b.chunk() for _ in range(12)] == [a.chunk() for _ in range(12)]
+    assert (b.passes, b.drawn, b.starved, b.refreshes) == (a.passes, a.drawn, a.starved, a.refreshes)
+    assert b.stats() == a.stats()
+
+
+def test_an_epoch_restored_part_way_serves_its_drawn_chunks_again_then_continues():
+    """A resumed trainer fast-forwards its sampler past the steps it trained, then trains the
+    chunk drawn ahead of the save; both come from the saved epoch, not from new draws."""
+    a = _planner()
+    epoch = a.epoch_chunks(10)
+    drawn = [next(epoch) for _ in range(4)]                    # 3 trained and 1 drawn ahead
+    state = a.state_dict()
+    assert state["epoch"] == drawn
+    rest = list(epoch) + list(a.epoch_chunks(10))              # the run had it gone on
+    b = _planner(seed=77)
+    b.load_state_dict(state)
+    assert b.state_dict()["epoch"] == drawn                    # saved again before it resumes: kept
+    resumed = b.epoch_chunks(10)
+    assert [next(resumed) for _ in range(4)] == drawn
+    assert list(resumed) + list(b.epoch_chunks(10)) == rest
+    assert b.state_dict()["epoch"] == a.state_dict()["epoch"]
+
+
+def test_an_epoch_restored_whole_starts_the_next_one_afresh():
+    a = _planner()
+    list(a.epoch_chunks(5))
+    state = a.state_dict()
+    assert len(state["epoch"]) == 5
+    b = _planner(seed=5)
+    b.load_state_dict(state)
+    assert list(b.epoch_chunks(5)) == list(a.epoch_chunks(5))
+
+
+def test_a_state_from_a_planner_set_up_differently_is_refused():
+    state = _planner().state_dict()
+    for other in (ChunkPlanner(_pools(range(30)), batch_size=4, anchor_frac=0.2, cliff_frac=0.1, universe=range(60)),
+                  ChunkPlanner(_pools(range(30)), batch_size=6, anchor_frac=0.3, cliff_frac=0.1, universe=range(60)),
+                  ChunkPlanner(_pools(range(30)), batch_size=6, anchor_frac=0.2, cliff_frac=0.1, universe=range(61))):
+        with pytest.raises(ValueError, match="set up as"):
+            other.load_state_dict(state)
+
+
+def test_the_saved_gate_state_is_read_from_trainer_state_and_absent_from_an_older_checkpoint(tmp_path):
+    state = {"global_step": 5, "stateful_callbacks": {difficulty.GATE_STATE: {
+        "args": {}, "attributes": {"planner": _planner().state_dict(), "refreshes": [{"step": 4}]}}}}
+    (tmp_path / "trainer_state.json").write_text(json.dumps(state))
+    saved = difficulty.saved_gate_state(tmp_path)
+    assert saved["refreshes"] == [{"step": 4}] and saved["planner"]["batch_size"] == 6
+    (tmp_path / "trainer_state.json").write_text(json.dumps({"global_step": 5, "stateful_callbacks": {}}))
+    assert difficulty.saved_gate_state(tmp_path) is None
+    assert difficulty.saved_gate_state(tmp_path / "missing") is None
+
+
 def test_planner_validates_its_rates_and_size():
     with pytest.raises(ValueError):
         ChunkPlanner(_pools(range(4)), batch_size=0)

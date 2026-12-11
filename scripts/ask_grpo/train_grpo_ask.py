@@ -164,13 +164,13 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "scripts" / "clarify"))   # [ask2]
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # [ask2]
-from evaluate import load_jsonl, score                       # noqa: E402
+from evaluate import load_jsonl, load_jsonl_set, score       # noqa: E402
 from prompt import messages_for_case, parse_output           # noqa: E402
 from baseline import (base_quant_name, load_base, load_registry,   # noqa: E402
                       resolve_base_quant, wandb_mode, write_base_marker)
 from train_sft import (SUBSET_SEED, chosen_adapter, full_val_eval,   # noqa: E402
                        inference_mode, limited, make_callbacks, refuse_to_replace,
-                       stack_versions, stratified_subset)
+                       retire_summary, stack_versions, stratified_subset)
 from protocol import PLACEBO_REPLY, turn1_messages            # noqa: E402  [ask2]
 from bank import ReplyBank, bank_pairs                        # noqa: E402  [ask2]
 from rollout import make_rollout, with_ask_cost               # noqa: E402  [ask2]
@@ -607,9 +607,11 @@ def main() -> int:
         # reads, and must not cancel a stop that someone has asked for.
         for stale in (STOP_FILE, PAUSED_MARKER):
             (out_dir / stale).unlink(missing_ok=True)
+        retired = retire_summary(out_dir, "grpo_val.json")
+        if retired is not None:
+            print("an earlier run's grpo_val.json is now %s: this run writes its own" % retired.name, flush=True)
 
-    train_cases = load_jsonl(args.train)
-    val_cases = load_jsonl(args.val)
+    train_cases, val_cases = load_jsonl_set(args.train, args.val)    # one version of the split files
     if args.limit:
         train_cases = train_cases[:args.limit]
     subset = stratified_subset(val_cases, args.eval_subset)

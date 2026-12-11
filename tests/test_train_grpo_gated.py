@@ -253,3 +253,110 @@ def test_a_resume_trims_the_run_log_before_reloading_it():
     src = (REPO / "scripts" / "train_grpo_gated.py").read_text(encoding="utf-8")
     trim = src.index("trim_log(difficulty_log, checkpoint_step(resume_from))")
     assert trim < src.index("n_obs = book.load(difficulty_log)")
+
+
+# ------------------------------------------------------------ resume
+
+N_PROMPTS, CHUNK, G, REPEAT = 40, 4, 2, 2      # 10 optimizer steps an epoch
+
+
+def _gated_run(out_dir, resume=None, restore=True):
+    """A tiny model trained by transformers' own Trainer through the gated sampler, the way
+    the GRPO trainer drives it: a batch is one repetition of a chunk's prompts x G, an
+    optimizer step takes the chunk's REPEAT batches, a made-up verdict per prompt fills the
+    book at each step's first batch, the gate refreshes from the book, and the planner's
+    state is saved with each checkpoint. A resume trims and reloads the book's log as the
+    trainer does. Returns the batches it trained on, in order."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import Trainer, TrainerCallback, TrainingArguments
+    from difficulty import make_gate_state, merge_unprobed, saved_gate_state, trim_log
+
+    ids = ["p%02d" % i for i in range(N_PROMPTS)]
+    book = DifficultyBook(ids, pool="latest")
+    log = out_dir / "difficulty_log.jsonl"
+    if resume is not None:
+        trim_log(log, gated.checkpoint_step(resume))
+        book.load(log)
+    book.attach_log(log)
+    planner = ChunkPlanner(merge_unprobed(book.shelves()), batch_size=CHUNK, anchor_frac=0.25,
+                           cliff_frac=0.1, seed=3, universe=range(N_PROMPTS))
+    Sampler = gated.gated_sampler_class()
+    trained = []
+
+    class Prompts(torch.utils.data.Dataset):
+        def __len__(self):
+            return N_PROMPTS
+
+        def __getitem__(self, i):
+            return {"idx": i}
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, idx):
+            return {"loss": ((self.w - idx.float()) ** 2).mean()}
+
+    class Gated(Trainer):
+        def _get_train_sampler(self, dataset=None):
+            return Sampler(dataset if dataset is not None else self.train_dataset, planner,
+                           mini_repeat_count=G, batch_size=CHUNK, repeat_count=REPEAT)
+
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            batch = inputs["idx"].tolist()
+            if len(trained) % REPEAT == 0:
+                for i in sorted(set(batch)):
+                    book.record(ids[i], (i * 7 + self.state.global_step) % (G + 1), G, self.state.global_step + 1)
+            trained.append(batch)
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+
+    args = TrainingArguments(output_dir=str(out_dir), per_device_train_batch_size=CHUNK * G,
+                             gradient_accumulation_steps=REPEAT, num_train_epochs=2, learning_rate=0.01,
+                             save_strategy="steps", save_steps=5, logging_strategy="no", report_to="none",
+                             use_cpu=True, seed=0, disable_tqdm=True, remove_unused_columns=False)
+    trainer = Gated(model=Tiny(), args=args, train_dataset=Prompts(),
+                    data_collator=lambda rows: {"idx": torch.tensor([r["idx"] for r in rows])})
+    gate = gated.make_gate_refresh(TrainerCallback, book, planner, 3, "frontier", log=lambda *a, **k: None)
+    trainer.add_callback(gate)
+    saved = saved_gate_state(resume) if resume is not None and restore else None
+    if saved is not None:
+        planner.load_state_dict(saved["planner"])
+        gate.history[:] = saved["refreshes"]
+    if resume is None or saved is not None:
+        trainer.add_callback(make_gate_state(TrainerCallback, planner, gate.history))
+    trainer.train(resume_from_checkpoint=str(resume) if resume is not None else None)
+    return trained
+
+
+def test_a_resumed_run_trains_on_the_prompts_the_uninterrupted_run_did(tmp_path):
+    """Mid-epoch (step 5 of 10), at the end of the epoch (10) and part-way through the
+    second (15). The planner was rebuilt from the seed and the shelves of the moment, so a
+    resume drew other prompts from there on; rebuilt that way it still does."""
+    import shutil
+    from difficulty import saved_gate_state
+    whole = tmp_path / "whole"
+    trained = _gated_run(whole)
+    assert len(trained) == 2 * 10 * REPEAT
+    # each checkpoint holds the epoch's draws so far, one chunk past the last step trained:
+    # the dataloader fetches a batch ahead
+    assert [len(saved_gate_state(whole / ("checkpoint-%d" % s))["planner"]["epoch"]) for s in (5, 10, 15)] == [6, 10, 6]
+    for step in (5, 10, 15):
+        for restore in (True, False):
+            run = tmp_path / ("resume-%d-%s" % (step, restore))
+            shutil.copytree(whole / ("checkpoint-%d" % step), run / ("checkpoint-%d" % step))
+            shutil.copy(whole / "difficulty_log.jsonl", run / "difficulty_log.jsonl")
+            again = _gated_run(run, resume=run / ("checkpoint-%d" % step), restore=restore)
+            assert len(again) == len(trained) - step * REPEAT
+            assert (again == trained[step * REPEAT:]) is restore, (step, restore)
+
+
+def test_every_gated_trainer_saves_and_restores_the_sampler():
+    for rel in ("scripts/train_grpo_gated.py", "scripts/grpo_discount/train_grpo_discount.py",
+                "scripts/grpo_penalty/train_grpo_penalty.py"):
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert "for chunk in self.planner.epoch_chunks(self.num_samples // self.batch_size):" in src, rel
+        assert "trainer.add_callback(make_gate_state(TrainerCallback, planner, gate.history))" in src, rel
+        restore = src.index("planner.load_state_dict(saved[\"planner\"])")
+        assert src.index("saved = saved_gate_state(resume_from)") < restore < src.index("trainer.train(resume_from_checkpoint"), rel

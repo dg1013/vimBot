@@ -526,3 +526,125 @@ def test_damage_inside_the_history_stops_the_resume_and_leaves_the_file(tmp_path
         _harness(tmp_path).restore(100)
     assert (tmp_path / "eval_history.jsonl").read_bytes() == before
     assert train_sft.read_history(tmp_path / "missing.jsonl") == []
+
+
+# ------------------------------------------- the final evaluation's files
+
+OLD_PASS = {"completions_val.jsonl": "old completions\n", "preds_val.jsonl": "old preds\n",
+            "exec_val.jsonl": "old exec\n", "sft_val.json": '{"old": true}\n'}
+
+
+def _stub_final_eval(monkeypatch, stop_after=None):
+    """full_val_eval with the model, the sandbox and the stack stubbed: every case answers
+    its gold command; `stop_after` cases in, the generation is killed."""
+    import types
+    peft = types.ModuleType("peft")
+    peft.PeftModel = types.SimpleNamespace(from_pretrained=lambda base, path: types.SimpleNamespace(eval=lambda: None))
+    monkeypatch.setitem(sys.modules, "peft", peft)
+    monkeypatch.setattr(train_sft, "load_base", lambda reg, four_bit: object())
+
+    def generate(model, tok, cases, reg, max_new_tokens, on_record):
+        records, preds = [], {}
+        for n, case in enumerate(cases):
+            if n == stop_after:
+                raise KeyboardInterrupt("killed while generating")
+            records.append({"id": case["id"], "completion": "ex: " + case["gold_command"]})
+            on_record(records[-1])
+            preds[case["id"]] = {"id": case["id"], "command": case["gold_command"], "mode": "ex"}
+        return records, preds
+
+    def exec_log(path, cases, scored):
+        Path(path).write_text("".join(json.dumps({"id": c["id"]}) + "\n" for c in cases))
+    monkeypatch.setattr(train_sft, "generate_predictions", generate)
+    monkeypatch.setattr(train_sft, "score", lambda cases, preds, timeout: {"per_case": {}})
+    monkeypatch.setattr(train_sft, "write_exec_log", exec_log)
+    monkeypatch.setattr(train_sft, "summarize", lambda cases, records, scored, reg, args, versions: {"n": len(cases)})
+    monkeypatch.setattr(train_sft, "stack_versions", lambda: {})
+
+
+def _final_eval(out_dir):
+    return train_sft.full_val_eval({"name": "m"}, None, out_dir / "adapter", _cases(3), out_dir,
+                                   load_in_4bit=False, max_new_tokens=8, timeout=1.0, val_path="val.jsonl",
+                                   run_name="r", condition="sft", wandb_state="off", training={},
+                                   summary_name="sft_val.json")
+
+
+def _old_pass(out_dir):
+    for name, text in OLD_PASS.items():
+        (out_dir / name).write_text(text)
+
+
+def test_the_final_evaluation_publishes_its_files_with_the_summary_last(tmp_path, monkeypatch):
+    import baseline
+    _old_pass(tmp_path)
+    _stub_final_eval(monkeypatch)
+    summary = _final_eval(tmp_path)
+    assert json.loads((tmp_path / "sft_val.json").read_text()) == summary
+    assert baseline.generation_problem(tmp_path / "sft_val.json") is None     # these are the summary's files
+    assert len((tmp_path / "completions_val.jsonl").read_text().splitlines()) == 3
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_a_rerun_killed_while_generating_leaves_the_earlier_pass_whole(tmp_path, monkeypatch):
+    """completions_val.jsonl was truncated and rewritten in place while the old summary
+    still marked the run finished: a kill left partial completions beside the old score."""
+    _old_pass(tmp_path)
+    _stub_final_eval(monkeypatch, stop_after=2)
+    with pytest.raises(KeyboardInterrupt):
+        _final_eval(tmp_path)
+    assert {n: (tmp_path / n).read_text() for n in OLD_PASS} == OLD_PASS
+
+
+def test_a_rerun_killed_while_publishing_leaves_no_summary(tmp_path, monkeypatch):
+    _old_pass(tmp_path)
+    _stub_final_eval(monkeypatch)
+    real, moved = Path.replace, []
+
+    def replace(self, target):
+        moved.append(self.name)
+        if len(moved) == 2:
+            raise KeyboardInterrupt("killed between two moves")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(KeyboardInterrupt):
+        _final_eval(tmp_path)
+    assert not (tmp_path / "sft_val.json").exists()                  # no summary: a driver runs it again
+    assert (tmp_path / "completions_val.jsonl").read_text() != OLD_PASS["completions_val.jsonl"]
+    monkeypatch.setattr(Path, "replace", real)
+    _final_eval(tmp_path)                                            # the rerun finishes the job
+    assert (tmp_path / "sft_val.json").exists() and not list(tmp_path.glob("*.partial"))
+
+
+def test_a_run_about_to_train_moves_an_earlier_summary_aside(tmp_path):
+    """Beside a new run's adapters, the finished run's summary said "done" for the whole of
+    the new run, and a driver skipped the folder after any interruption."""
+    (tmp_path / "sft_val.json").write_text('{"old": true}')
+    aside = train_sft.retire_summary(tmp_path, "sft_val.json")
+    assert not (tmp_path / "sft_val.json").exists() and aside.read_text() == '{"old": true}'
+    assert aside.name.startswith("sft_val.replaced-") and aside.suffix == ".json"
+    assert train_sft.retire_summary(tmp_path, "sft_val.json") is None
+
+
+def test_every_trainer_moves_an_earlier_summary_aside_before_it_trains():
+    for rel, name in (("scripts/train_sft.py", "sft_val.json"), ("scripts/cliff_sft/train_sft_cliff.py", "sft_val.json"),
+                      ("scripts/ask_sft/train_sft_ask.py", "sft_val.json"), ("scripts/train_grpo.py", "grpo_val.json"),
+                      ("scripts/train_grpo_gated.py", "grpo_val.json"), ("scripts/ask_grpo/train_grpo_ask.py", "grpo_val.json"),
+                      ("scripts/grpo_discount/train_grpo_discount.py", "grpo_val.json"),
+                      ("scripts/grpo_penalty/train_grpo_penalty.py", "grpo_val.json")):
+        src = (REPO / rel).read_text(encoding="utf-8")
+        retire = src.index('retire_summary(out_dir, "%s")' % name)
+        assert retire < src.index("trainer.train("), rel
+
+
+# ------------------------------------------- one version of the split files
+
+TRAINERS = ("scripts/train_sft.py", "scripts/cliff_sft/train_sft_cliff.py", "scripts/ask_sft/train_sft_ask.py",
+            "scripts/train_grpo.py", "scripts/ask_grpo/train_grpo_ask.py", "scripts/train_grpo_gated.py",
+            "scripts/grpo_discount/train_grpo_discount.py", "scripts/grpo_penalty/train_grpo_penalty.py")
+
+
+def test_every_trainer_reads_train_and_val_as_one_set():
+    for rel in TRAINERS:
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert "train_cases, val_cases = load_jsonl_set(args.train, args.val)" in src, rel
+        assert "load_jsonl(args.train)" not in src and "load_jsonl(args.val)" not in src, rel

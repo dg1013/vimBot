@@ -50,6 +50,13 @@ prompts stay visited and a regression is noticed) and from the cliff at
 "skip with a probability, never with certainty"). Frontier prompts are
 served in shuffled passes, each once per pass, so coverage is even; when the
 pools are refreshed the not-yet-visited part of the current pass is kept.
+
+The planner's state is part of a run's: its random generator, the passes and
+where each one stands, and the chunks drawn so far in the epoch. A trainer
+saves it in every checkpoint (`make_gate_state`) and puts it back on a resume
+(`saved_gate_state`, `ChunkPlanner.load_state_dict`). Without it a resume
+rebuilt the planner from the seed and the shelves of the moment, and drew
+other prompts than the run it continues would have, from the resume on.
 """
 import collections
 import json
@@ -274,6 +281,8 @@ class ChunkPlanner:
         self.refreshes = 0
         self._wrapped = set()
         self.universe = list(universe) if universe is not None else None
+        self.epoch = []                 # the chunks drawn so far in the current epoch
+        self.replay = []                # chunks a restored state serves again first
         self.set_pools(pools, initial=True)
 
     def set_pools(self, pools, initial=False):
@@ -352,6 +361,93 @@ class ChunkPlanner:
         return {"sizes": self.sizes(), "passes": dict(self.passes),
                 "drawn": dict(self.drawn), "starved": self.starved,
                 "refreshes": self.refreshes}
+
+    def epoch_chunks(self, n):
+        """One epoch of `n` chunks, as a sampler asks for them. A trainer resumed part-way
+        through an epoch fast-forwards its sampler past the steps already trained, so after
+        `load_state_dict` the chunks that epoch had drawn are served again first (the
+        fast-forward skips them; the one drawn ahead of the save is trained next), and new
+        draws continue from the restored state. A state saved at the end of an epoch has
+        nothing to serve again: the next epoch starts afresh."""
+        replay, self.replay = self.replay, []
+        if len(replay) >= n:
+            replay = []
+        self.epoch = [list(c) for c in replay]
+        for j in range(n):
+            if j < len(replay):
+                chunk = list(replay[j])
+            else:
+                chunk = self.chunk()
+                self.epoch.append(chunk)
+            yield chunk
+
+    def state_dict(self):
+        """Everything later draws depend on, as JSON."""
+        version, internal, gauss = self.rng.getstate()
+        return {"batch_size": self.batch_size, "anchor_frac": self.anchor_frac,
+                "cliff_frac": self.cliff_frac,
+                "universe_size": None if self.universe is None else len(self.universe),
+                "rng": [version, list(internal), gauss],
+                "cycles": {k: list(v) for k, v in self.cycles.items()},
+                "cursor": dict(self.cursor), "passes": dict(self.passes),
+                "drawn": dict(self.drawn), "starved": self.starved,
+                "refreshes": self.refreshes,
+                # a restored state not yet served again is still this epoch's draws
+                "epoch": [list(c) for c in (self.epoch or self.replay)]}
+
+    def load_state_dict(self, state):
+        """Put back a state from `state_dict`. A planner set up differently (chunk size,
+        rates, number of prompts) would not be the same run, so it is refused."""
+        mine = {"batch_size": self.batch_size, "anchor_frac": self.anchor_frac,
+                "cliff_frac": self.cliff_frac,
+                "universe_size": None if self.universe is None else len(self.universe)}
+        theirs = {k: state.get(k) for k in mine}
+        if theirs != mine:
+            raise ValueError("the saved sampler state was set up as %s, this run as %s" % (theirs, mine))
+        version, internal, gauss = state["rng"]
+        self.rng.setstate((version, tuple(internal), gauss))
+        self.cycles = {name: list(state["cycles"].get(name, [])) for name in self.ORDER}
+        self.cursor = {name: int(state["cursor"].get(name, 0)) for name in self.ORDER}
+        self.passes = {name: int(state["passes"].get(name, 0)) for name in self.ORDER}
+        self.drawn = collections.Counter(state["drawn"])
+        self.starved = int(state["starved"])
+        self.refreshes = int(state["refreshes"])
+        self.replay = [list(c) for c in state["epoch"]]
+        self.epoch = []
+
+
+# The name transformers files the gate's saved state under in trainer_state.json
+# (`stateful_callbacks`, keyed by the callback's class name).
+GATE_STATE = "GateState"
+
+
+def make_gate_state(base, planner, history):
+    """A callback that has transformers write the planner's state, and the gate's refresh
+    history, into every checkpoint's trainer_state.json: the file it writes last, so a
+    checkpoint that counts as complete carries them. `base` is TrainerCallback (passed in so
+    this module needs no transformers to import); `history` is the gate's own list, read at
+    each save."""
+    from transformers.trainer_callback import ExportableState
+
+    class GateState(base, ExportableState):
+        def state(self):
+            return {"args": {}, "attributes": {"planner": planner.state_dict(),
+                                               "refreshes": list(history)}}
+
+    assert GateState.__name__ == GATE_STATE
+    return GateState()
+
+
+def saved_gate_state(checkpoint):
+    """{"planner", "refreshes"} as `make_gate_state` saved them in `checkpoint`, or None for
+    a checkpoint written before the state was saved."""
+    try:
+        saved = json.loads((pathlib.Path(checkpoint) / "trainer_state.json").read_text(encoding="utf-8"))
+        attributes = saved["stateful_callbacks"][GATE_STATE]["attributes"]
+        attributes["planner"]["rng"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return attributes
 
 
 def trim_log(path, upto_step):

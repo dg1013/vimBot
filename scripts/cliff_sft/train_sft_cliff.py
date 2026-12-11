@@ -151,10 +151,10 @@ os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")   # see baseline.py
 REPO = pathlib.Path(__file__).resolve().parents[2]   # [cliff] one folder deeper than scripts/
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
-from evaluate import load_jsonl, score, write_exec_log       # noqa: E402
+from evaluate import load_jsonl, load_jsonl_set, score, write_exec_log # noqa: E402
 from prompt import messages_for_case, render_target          # noqa: E402
-from baseline import (NF4, base_quant_name, generate_predictions,   # noqa: E402
-                      load_base, load_registry, summarize, vim_version,
+from baseline import (NF4, base_quant_name, file_digest, generate_predictions,   # noqa: E402
+                      load_base, load_registry, publish, summarize, vim_version,
                       wandb_mode, write_base_marker)
 from baseline import resolve_base_quant                       # noqa: E402  [cliff]
 
@@ -659,6 +659,12 @@ def full_val_eval(reg, tok, adapter, val_cases, out_dir, *, load_in_4bit, max_ne
     by the same code, 2026-09-12). Writes completions_val.jsonl,
     preds_val.jsonl, exec_val.jsonl and `summary_name` under `out_dir`;
     returns the summary.
+
+    The four are written beside their names and published the way baseline.py
+    publishes a pass: the summary already there is taken away first, and the
+    new one, which records its files' digests, arrives last. Drivers read the
+    summary as "this run is finished", so a rerun stopped part-way must never
+    leave new completions beside an old summary.
     """
     import torch
     from peft import PeftModel
@@ -668,18 +674,21 @@ def full_val_eval(reg, tok, adapter, val_cases, out_dir, *, load_in_4bit, max_ne
     final_model.eval()
     print("\nfinal evaluation: full val (%d rows) with %s" % (len(val_cases), adapter.name),
           flush=True)
-    comp_path = out_dir / "completions_val.jsonl"
-    with comp_path.open("w", encoding="utf-8") as comp:
+    comp_path, preds_path, exec_path = (out_dir / name for name in (
+        "completions_val.jsonl", "preds_val.jsonl", "exec_val.jsonl"))
+    summary_path = out_dir / summary_name
+    part = lambda p: p.with_name(p.name + ".partial")              # noqa: E731
+    with part(comp_path).open("w", encoding="utf-8") as comp:
         records, preds = generate_predictions(
             final_model, tok, val_cases, reg, max_new_tokens,
             lambda rec: comp.write(json.dumps(rec, ensure_ascii=False) + "\n"))
-    with (out_dir / "preds_val.jsonl").open("w", encoding="utf-8") as fh:
+    with part(preds_path).open("w", encoding="utf-8") as fh:
         for cid in sorted(preds):
             fh.write(json.dumps(preds[cid]) + "\n")
     del final_model, base
     torch.cuda.empty_cache()
     scored = score(val_cases, preds, timeout=timeout)
-    write_exec_log(str(out_dir / "exec_val.jsonl"), val_cases, scored)
+    write_exec_log(str(part(exec_path)), val_cases, scored)
 
     summary_args = SimpleNamespace(
         split="val", cases=val_path, max_new_tokens=max_new_tokens,
@@ -687,9 +696,23 @@ def full_val_eval(reg, tok, adapter, val_cases, out_dir, *, load_in_4bit, max_ne
         adapter=str(adapter), base_quant=base_quant_name(load_in_4bit))
     summary = summarize(val_cases, records, scored, reg, summary_args, stack_versions())
     summary["training"] = training
-    (out_dir / summary_name).write_text(
-        json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    summary["files"] = {p.name: file_digest(part(p)) for p in (comp_path, preds_path, exec_path)}
+    part(summary_path).write_text(json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    publish([comp_path, preds_path, exec_path, summary_path])     # the summary last: it marks the run complete
     return summary
+
+
+def retire_summary(out_dir, name):
+    """Move an earlier run's summary out of the way of a run about to train in its folder.
+    Drivers take the summary for "finished", so beside the new run's adapters it would say
+    the new run was done until the new run's own final evaluation replaced it. Kept, under
+    a time stamp. Returns where it went, or None."""
+    path = pathlib.Path(out_dir) / name
+    if not path.exists():
+        return None
+    aside = path.with_name("%s.replaced-%s%s" % (path.stem, time.strftime("%Y%m%d-%H%M%S"), path.suffix))
+    path.rename(aside)
+    return aside
 
 
 def build_arg_parser():
@@ -780,9 +803,11 @@ def main() -> int:
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else REPO / "runs" / args.run_name
     refuse_to_replace(out_dir, args)
     out_dir.mkdir(parents=True, exist_ok=True)
+    retired = None if args.inspect else retire_summary(out_dir, "sft_val.json")
+    if retired is not None:
+        print("an earlier run's sft_val.json is now %s: this run writes its own" % retired.name, flush=True)
 
-    train_cases = load_jsonl(args.train)
-    val_cases = load_jsonl(args.val)
+    train_cases, val_cases = load_jsonl_set(args.train, args.val)    # one version of the split files
     if args.limit:
         train_cases = train_cases[:args.limit]
     subset = stratified_subset(val_cases, args.eval_subset)
