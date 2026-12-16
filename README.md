@@ -21,10 +21,10 @@ line.
 
 | Step | Example |
 |---|---|
-| The request | "change the text inside the quotes to done" |
-| The text | `state("open")` |
-| The model's answer | `ci"done<Esc>` |
-| The text after running it | `state("done")` |
+| Request | "change the text inside the quotes to done" |
+| Text | `state("open")` |
+| Model's answer | `ci"done<Esc>` |
+| Text after running it | `state("done")` |
 
 A task is **solved** when running the model's answer in Vim leaves exactly the
 expected text. Nothing else counts. The command itself is never compared: with
@@ -302,62 +302,54 @@ published. The other counts are under [Tests](#tests).
 
 ## What the experiments showed
 
-Unless a line says otherwise, the numbers are on the 429-task test set.
+Numbers are on the 429-task test set unless a line says validation.
 
 1. **Supervised fine-tuning does most of the work.** It takes the 4B from 59
-   solved tasks to 207, and the share of answers that run at all from 58.5% to
-   92.1%.
+   solved tasks to 207, and the share of answers that run from 58.5% to 92.1%.
 2. **RL with an executed reward adds 26 solved tasks, then stops paying.** Two
-   rounds take 207 to 233 (+6.1 points, 95% interval +1.6 to +10.5). Every RL
-   experiment after that was inconclusive or worse on its main comparison: two
-   other reward shapes, harder prompt mixes, larger sample groups and other
-   starting points. RL on this model ended there. One of those experiments
-   is written up in [`scripts/grpo_discount/`](scripts/grpo_discount).
-3. **A bigger model beats cleverer methods on a small one.** One recipe gives
-   27.0 / 34.1 / 44.4 / 48.3% on validation for the 0.8B / 2B / 4B / 9B models.
-   The 27B was fine-tuned with QLoRA inside the 24 GB card, at a peak of
-   17.9 GiB and in 4.4 hours. From that single run it solves 67.8% of the test
-   set, 13 points above the served 4B. How it fits is in
+   rounds take 207 to 233 (+6.1 points, 95% interval +1.6 to +10.5). Every later
+   RL experiment was inconclusive or worse on its main comparison: two other
+   reward shapes, harder prompt mixes, larger sample groups, other starting
+   points. One is written up in [`scripts/grpo_discount/`](scripts/grpo_discount).
+3. **A bigger model beats cleverer methods on a small one.** The same recipe
+   scores 27.0 / 34.1 / 44.4 / 48.3% on validation at 0.8B / 2B / 4B / 9B. QLoRA
+   fits the 27B on the same 24 GB card (17.9 GiB peak, 4.4 hours), and that
+   single run solves 67.8%, 13 points above the served 4B. See
    [`scripts/qlora27b/`](scripts/qlora27b).
-4. **More data still pays.** Training on 25%, 50% and 100% of the data gives +8.2
-   validation points per doubling (95% interval +5.4 to +10.8). A follow-up that
-   added 926 new prompts for one category gained only +1.0 there, because the new
-   prompts did not resemble the held-out ones.
+4. **More data still pays:** +8.2 validation points per doubling, measured at
+   25%, 50% and 100% of the training data (95% interval +5.4 to +10.8). A
+   targeted batch of 926 prompts for one category gained only +1.0 there: the
+   new prompts did not resemble the held-out ones.
 5. **Asking when unsure helps, and about half of the gain is the second
-   attempt.** The model draws eight answers and the sandbox runs them. If the
-   most common *result* is shared by five or fewer of the eight, the model asks
-   one clarifying question. With simulated replies that takes 54.3% to 59.7%
-   while asking on 40% of requests, and the threshold was fixed on validation
-   before any test sample was drawn. With a reply that says nothing it reaches
-   57.1%. The rule as it is served is in [`scripts/serve/`](scripts/serve).
-6. **A learned reranker picks better than a vote, and it is the limit.** A
-   second adapter, trained on samples the executor had labeled, reads each
-   candidate command and judges whether it would make the requested edit. Over
-   eight samples that takes 54.3% to 59.9% (p = 0.001), where a majority vote
-   gives 56.2%. With samples pooled from the 4B and the 9B it reaches 65.9%. At
-   128 samples per model a correct command is among the candidates for 89.0% of
-   tasks, but the pick does not improve. See
+   attempt.** The sandbox runs eight sampled answers; if the most common
+   *result* is shared by five or fewer, the model asks one clarifying question.
+   With simulated replies that takes 54.3% to 59.7%, asking on 40% of tasks; a
+   reply that says nothing gives 57.1%. The threshold was set on validation
+   before any test sample was drawn. The served rule is in
+   [`scripts/serve/`](scripts/serve).
+6. **A learned reranker beats a majority vote and is now the bottleneck.**
+   Trained on samples the executor labeled, it picks one of eight and takes the
+   4B from 54.3% to 59.9% (p = 0.001); the vote gives 56.2%. With 128 samples
+   each from the 4B and the 9B, a correct command is among the candidates for
+   89.0% of tasks, yet the pick is no better than at four each (65.9%). See
    [`scripts/reranker/`](scripts/reranker) and
    [`scripts/serve_pooled/`](scripts/serve_pooled).
-7. **Retrieval is not a substitute for training.** Giving the 4B as released its
-   five most similar training examples (BM25 keyword retrieval) lifts it from
-   13.8% to 34.0%, half of the gap to the fine-tuned model. Five random examples
-   lower it to 10.0%. Added to the fine-tuned model, retrieval changes nothing
-   measurable (−1.9, inconclusive). The control and the leakage check are in
+7. **Retrieval is not a substitute for training.** The five most similar
+   training examples in the prompt (BM25 keyword retrieval) lift the 4B as
+   released from 13.8% to 34.0%, half the gap to the fine-tuned model; five
+   random ones lower it to 10.0%. On the fine-tuned model retrieval changes
+   nothing measurable (−1.9, inconclusive). The leakage check is in
    [`scripts/retrieval/`](scripts/retrieval).
-8. **Distilling the 27B into the 4B was inconclusive, three ways.** Soft
-   targets, on-policy distillation, and training on the 27B's written reasoning
-   each failed to separate from their baseline.
-9. **One seed can fake a result.** A change that gained 6.8 validation points at
-   one seed lost 2.7 at a second, and a seed alone moves a 4B run by about five
-   points. [Two decisions](#two-decisions) has what changed afterwards.
+8. **Distilling the 27B into the 4B was inconclusive three ways:** soft targets,
+   on-policy distillation, and training on the 27B's written reasoning.
+9. **One seed can fake a result.** A change gained 6.8 validation points at one
+   seed and lost 2.7 at a second. See [Two decisions](#two-decisions).
 10. **The sandbox had to move into the kernel.** An earlier design, a static
-    command screen plus Vim's own restricted mode, was bypassed sixteen ways in
-    testing. Each bypass is now a regression test, and Vim runs in a box with a
-    near-empty filesystem, no network and a 57-syscall allowlist. On the
-    development machine that design held through 188,727 consecutive calls at
-    about 420 per second with no failed start, for about 3 ms of overhead per
-    call. The design, and what was rejected, are in
+    command screen plus Vim's restricted mode, was bypassed sixteen ways in
+    testing; each bypass became a regression test. Vim now runs in a box with a
+    near-empty filesystem, no network and a 57-syscall allowlist. It adds about
+    3 ms per call and ran 188,727 calls in a row with no failed start. The
+    design and what was rejected are in
     [`scripts/sandbox_containment/`](scripts/sandbox_containment).
 
 ## What is built and what is not
