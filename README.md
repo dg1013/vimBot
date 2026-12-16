@@ -42,10 +42,11 @@ task gets one attempt and there is no partial credit.
 - **What the repository covers, end to end.** Dataset generation filtered by
   execution, QLoRA fine-tuning, RL from verifiable rewards, execution-based
   evaluation, sandboxing of untrusted model output, serving with vLLM and
-  measuring its cost, and a Model Context Protocol (MCP) tool server.
+  measuring its cost, a Model Context Protocol (MCP) tool server, and a Neovim
+  plugin that uses it.
 - **Scale.** A 7,522-case dataset built and checked by execution for this
   project, more than 40 experiments (30 of them with the comparison rule written
-  down before the run), and nearly 2,000 automated tests.
+  down before the run), and more than 2,000 automated tests.
 - **Hardware.** Everything was trained, evaluated and served on one RTX 3090 with
   24 GB of memory.
 - **Results that did not work are kept.** Most of what was tried after the first
@@ -209,6 +210,7 @@ function with terms that resist gaming.
 | Supervised fine-tuning | LoRA adapters trained on instruction and command pairs | [`scripts/train_sft.py`](scripts/train_sft.py) |
 | Reinforcement learning | GRPO with the execution check as the reward | [`scripts/train_grpo.py`](scripts/train_grpo.py), [`scripts/train_grpo_gated.py`](scripts/train_grpo_gated.py) |
 | Serving | A vLLM endpoint, and a tool server that asks one clarifying question when the model is unsure | [`scripts/serve/`](scripts/serve) |
+| Editor plugin | In Neovim, puts the answer on the command line for the user to run or drop | [`scripts/nvim/`](scripts/nvim) |
 
 ## Try it without a GPU
 
@@ -295,9 +297,9 @@ pip install -r requirements-dev.txt
 python3 scripts/run_tests.py
 ```
 
-That gives 1,784 passed and 167 skipped, in under two minutes on the
+That gives 1,790 passed and 219 skipped, in under two minutes on the
 development machine. Most of the skipped tests need the packages in
-`requirements-train.txt`, or the dataset and run outputs, which are not
+`requirements-train.txt`, Neovim, or the dataset and run outputs, which are not
 published. The other counts are under [Tests](#tests).
 
 ## What the experiments showed
@@ -361,7 +363,9 @@ As of December 2026:
   the SFT and GRPO trainers (an RL run checkpoints and resumes after an
   interruption), vLLM serving with latency, throughput and cost, and an MCP
   server that offers the model to other tools.
-- **Not built:** an editor plugin, and a build that runs without a GPU.
+- **Built, not yet measured:** a first version of a Neovim plugin. Its tests use
+  a scripted model; it has not been tried with the real one.
+- **Not built:** a build that runs without a GPU.
 - **Not measured:** a hosted frontier model as a baseline, and replies from real
   people to the clarifying question.
 - **Not published:** the dataset, its splits and the run outputs, which include
@@ -424,6 +428,22 @@ user's answer. Sampled commands are run only on a copy of the text, and neither
 tool ever applies a command to the user's file: the user gets the command and
 decides whether to run it.
 
+**From Neovim.** The plugin in [`scripts/nvim/`](scripts/nvim) calls the same two
+tools. `:VimBot delete every blank line` puts the answer on the command line,
+typed but not run: Enter runs it and Esc drops it. It needs Neovim 0.10 or
+later, the endpoint above and an interpreter that has the training packages. It
+sends texts of up to 19 lines, the longest the model was trained on. In the
+Neovim configuration:
+
+```lua
+vim.opt.rtp:prepend("/path/to/vimBot/scripts/nvim")
+require("vimbot").setup({ python = "/path/to/python3" })
+```
+
+`:checkhealth vimbot` says what is missing. To try it without touching a file,
+`python3 scripts/nvim/try_in_box.py notes.txt` opens a copy of `notes.txt` in a
+Neovim that has the plugin loaded and runs in a bubblewrap box of its own.
+
 ## Repository map
 
 Three files to open first: [`src/evaluate.py`](src/evaluate.py) decides whether an
@@ -452,12 +472,13 @@ scripts/
   build_*.py, ...    dataset building, curation and splitting
   deep_regex/        converts regex-description corpora into validated Vim tasks
   serve/             vLLM launcher, the clarifying-question round trip, the MCP server
+  nvim/              the Neovim plugin, a client of that server, and the box its tests run in
   <experiment>/      one folder per experiment, with its code and its tests
 tests/               the core test suite
 exports/             builds one spreadsheet of every dataset and run (needs the local data)
 ```
 
-`scripts/` has 50 folders. An experiment folder holds its scripts, its tests
+`scripts/` has 51 folders. An experiment folder holds its scripts, its tests
 (`test_*.py`) and, where a run is long, a launcher. `deep_regex/` and
 `sandbox_containment/` are tested from `tests/` instead, and `never_review/`
 holds one helper module.
@@ -520,6 +541,7 @@ the index below.
 | Folder | What it holds |
 |---|---|
 | [`serve/`](scripts/serve) | The vLLM launcher, the adapter merge, the round trip, the MCP server, and the latency and parity measurements |
+| `nvim/` | The Neovim plugin, the box its tests run Neovim in, and a launcher for trying the plugin on a copy of a file |
 | [`sandbox_containment/`](scripts/sandbox_containment) | The attack program that tests the box from inside, and `replay.py`, which re-checks every verdict after a Vim, C library or kernel upgrade |
 
 </details>
@@ -680,16 +702,18 @@ layer it came from.
 
 ### Tests
 
-1,981 tests: 1,175 in `tests/` and 806 across the 47 `scripts/` folders, each
-folder in its own pytest process.
+2,039 tests: 1,175 in `tests/` and 864 across the 48 `scripts/` folders that
+have tests, each folder in its own pytest process.
 
-- With the dataset present, 1,972 pass and 9 skip by design.
-- In a fresh clone there is no dataset, so 1,879 pass and 89 skip (its 14
-  checks of reference cases become one skip). That check ran with the training
-  packages installed.
-- In a fresh clone with only `requirements-dev.txt`, 1,784 pass and 167 skip.
-  The 95 tests that need the training packages skip too. Two test files skip
-  whole and count as one skip each, so the total is lower.
+- With the dataset, the training packages and Neovim present, 2,030 pass and
+  9 skip by design.
+- In a fresh clone there is no dataset, so 1,937 pass and 89 skip (its 14
+  checks of reference cases become one skip). Ten of the tests that pass need a
+  model's tokenizer in the local cache, and skip without it.
+- In a fresh clone with only `requirements-dev.txt`, 1,790 pass and 219 skip,
+  or 1,839 and 170 with Neovim installed. The 98 tests that need the training
+  packages skip too. Two test files skip whole and count as one skip each, so
+  the total is lower.
 
 The suite includes an adversarial battery of hostile commands (file writes,
 shell escapes, hangs) that encodes bugs found during development, a list of
@@ -700,8 +724,8 @@ check that no split shares a template or a command with another.
 
 Python 3.11+, PyTorch 2.13, Hugging Face Transformers 5.16, PEFT, TRL 1.12
 (`SFTTrainer` and `GRPOTrainer`), bitsandbytes for 4-bit QLoRA, vLLM 0.27, the
-MCP Python SDK, bubblewrap and seccomp, pytest, and Weights & Biases for run
-logging. Exact versions are in
+MCP Python SDK, Lua for the Neovim plugin, bubblewrap and seccomp, pytest, and
+Weights & Biases for run logging. Exact versions are in
 [`requirements-train.txt`](requirements-train.txt).
 
 ## License
