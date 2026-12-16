@@ -1,0 +1,90 @@
+# Runs the test suites on every push and pull request, each time in a fresh
+# GitHub-hosted virtual machine that is thrown away afterwards.
+#
+# It runs what a fresh clone can run: no dataset, no trained adapters, no GPU, and
+# only the packages in requirements-dev.txt. Tests that need more than that skip.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The job reads the code and nothing else: no token that can write, no secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash          # named, so that a failing command in a pipe fails the step
+
+jobs:
+  tests:
+    # Ubuntu 22.04 on purpose. The sandbox lets Vim make a fixed list of system
+    # calls, and that list was measured with this release's Vim and C library: a
+    # newer release may ask for calls that are not on it. GitHub retires this
+    # image in April 2027. Before then, either the list is measured again on a
+    # newer release, or these steps move into an Ubuntu 22.04 container.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      # Actions are pinned to a commit, so a moved tag cannot change what runs here.
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1          # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0      # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Vim and bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends vim bubblewrap
+
+      # For the tests that drive Neovim. They skip when it is missing, and the
+      # packaged one is too old. The download is checked against a fixed digest.
+      - name: Install Neovim
+        env:
+          NVIM_VERSION: v0.13.0
+          NVIM_SHA256: c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0
+        run: |
+          curl --fail --silent --show-error --location \
+            --output "$RUNNER_TEMP/nvim.tar.gz" \
+            "https://github.com/neovim/neovim/releases/download/$NVIM_VERSION/nvim-linux-x86_64.tar.gz"
+          echo "$NVIM_SHA256  $RUNNER_TEMP/nvim.tar.gz" | sha256sum --check -
+          mkdir -p "$HOME/.local/opt"
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$HOME/.local/opt"
+          echo "$HOME/.local/opt/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Install the test packages
+        run: python -m pip install -r requirements-dev.txt
+
+      # Vim's version is part of what the tests measure, so it goes into the log.
+      - name: Show what the tests run against
+        run: |
+          python --version
+          vim.basic --version | head -n 2
+          bwrap --version
+          nvim --version | head -n 1
+          uname -r
+
+      # Before a thousand tests fail one by one: can a box be made on this machine
+      # at all, and does one command come back right through it?
+      - name: Check that the sandbox starts
+        run: |
+          unshare --user --map-root-user true
+          python src/executor.py --text 'state("open")' --mode keys --command 'ci"done<Esc>' \
+            > "$RUNNER_TEMP/after.txt"
+          cat "$RUNNER_TEMP/after.txt"
+          grep --fixed-strings --line-regexp 'state("done")' "$RUNNER_TEMP/after.txt"
+
+      - name: Run the tests
+        run: python scripts/run_tests.py
