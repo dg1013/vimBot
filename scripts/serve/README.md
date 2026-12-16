@@ -199,4 +199,4 @@ executions (agreement answers, disagreement asks, failed samples count against
 agreement), the reply and its expiry, refusal of out-of-scope commands, the two
 typed errors for a text that is too long and an endpoint that does not answer,
 the merge marker and the safe stop. Tests that need the training packages skip
-without them, and one downloads the model's tokenizer.
+without them, and two download the model's tokenizer.
