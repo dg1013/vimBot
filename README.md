@@ -14,22 +14,55 @@ By **Denson**.
 He set the task and its limits, read and judged each of the 429 held-out test
 tasks, and decided which experiments got GPU time.
 
-## One task
+## Three tasks, scored by running them
 
 Vim is a text editor driven by short typed commands: `dd`, for example, deletes a
-line.
+line. A task is a request, a text, and the text the edit must produce. Here are
+three made-up ones, each with a reference command and a second command of the
+kind a model writes:
 
-| Step | Example |
-|---|---|
-| Request | "change the text inside the quotes to done" |
-| Text | `state("open")` |
-| Model's answer | `ci"done<Esc>` |
-| Text after running it | `state("done")` |
+| Request | Reference command | Prediction | Does it run? | Is the text right? |
+|---|---|---|---|---|
+| delete every blank line | `g/^$/d` | `v/./d` | yes | yes |
+| delete the first line | `dd` | `1d` | yes | yes |
+| replace cat with dog everywhere | `%s/cat/dog/g` | `s/cat/dog/` | yes | **no** |
 
-A task is **solved** when running the model's answer in Vim leaves exactly the
-expected text. Nothing else counts. The command itself is never compared: with
-the cursor on the first line, `dd` and `:1d` both delete it, and both pass. Each
-task gets one attempt and there is no partial credit.
+The scorer runs each command in a sandboxed Vim and compares the text it leaves
+with the expected text. The reference commands score **3 of 3** and the
+predictions **2 of 3**. Both runs take seconds on a laptop, with no model and no
+GPU: the commands and their output are under
+[Try it without a GPU](#try-it-without-a-gpu).
+
+- **A different command can make the right edit.** `v/./d` deletes the lines that
+  hold no character and `g/^$/d` the lines that are empty, which are the same
+  lines. `dd` is two keystrokes and `1d` an ex command, and both delete the first
+  line, where the cursor is. The scorer never compares commands, so both
+  predictions pass. Comparing them as strings would have failed two right
+  answers.
+- **A command that runs can still be wrong.** `s/cat/dog/` is a correct Vim
+  command and raises no error. It replaces the first `cat` on one line, and the
+  text holds three, so two are left. That answer is **valid** and **not solved**.
+  The results below count the two separately, as "answers that run" and "tasks
+  solved".
+
+A task is **solved** when running the answer in Vim leaves exactly the expected
+text. Nothing else counts. Each task gets one attempt and there is no partial
+credit.
+
+That one check carries the rest of this page:
+
+- **It is the RL reward.** In training the model samples eight answers to a
+  request and each one is run. An answer that does not run earns 0. One that runs
+  and leaves the wrong text, like the third prediction, earns 0.1. One that leaves
+  the right text earns 1.0, plus up to 0.2 for brevity. There is no reward model
+  and there are no human labels. See [The RL reward](#the-rl-reward).
+- **It is the measure.** On 429 held-out tasks it counts 59 solved by the 4B as
+  released, 207 after supervised fine-tuning, 233 after two RL rounds, and 291 by
+  the fine-tuned 27B. See [Results](#results).
+- **It decides what to serve.** The 27B solves 58 more of those tasks than the
+  4B. Served, it takes a median 0.63 s a request against 0.17 s, and about seven
+  times the GPU cost per solved task. The choice between the two, and a pool of
+  smaller models, rests on those figures. See [Two decisions](#two-decisions).
 
 ## At a glance
 
@@ -285,10 +318,10 @@ failures:
     got: ['dog and cat', 'hot cat']
 ```
 
-`v/./d` is not the reference `g/^$/d`, and `1d` is not `dd`, yet both pass
-because the text ends up right. `s/cat/dog/` runs without an error and leaves
-the wrong text, so it is valid and not solved. The evaluator exits 0 only when
-every case is solved, which lets a script use it as a gate.
+These are the three tasks at the top of this page. Two predictions pass with a
+command that is not the reference, and the third runs without an error and
+leaves the wrong text, so it is valid and not solved. The evaluator exits 0 only
+when every case is solved, which lets a script use it as a gate.
 
 **Run the tests.** The suite runs with only `pytest` and `pyyaml` installed:
 
@@ -297,7 +330,7 @@ pip install -r requirements-dev.txt
 python3 scripts/run_tests.py
 ```
 
-That gives 1,790 passed and 219 skipped, in under two minutes on the
+That gives 1,810 passed and 223 skipped, in under two minutes on the
 development machine. Most of the skipped tests need the packages in
 `requirements-train.txt`, Neovim, or the dataset and run outputs, which are not
 published. The other counts are under [Tests](#tests).
@@ -363,8 +396,13 @@ As of December 2026:
   the SFT and GRPO trainers (an RL run checkpoints and resumes after an
   interruption), vLLM serving with latency, throughput and cost, and an MCP
   server that offers the model to other tools.
-- **Built, not yet measured:** a first version of a Neovim plugin. Its tests use
-  a scripted model; it has not been tried with the real one.
+- **Built and tested with scripted answers, not measured:** a first version of a
+  Neovim plugin. Its tests drive a real Neovim against a scripted tool server,
+  and one of them runs the real tool server and sandbox with a scripted model.
+  They show what the plugin does with an answer, not how good the answers are:
+  no figure on this page comes from the plugin.
+- **Not yet run on the GPU:** the plugin against the served model, and texts
+  longer than the 19 lines the model was trained on.
 - **Not built:** a build that runs without a GPU.
 - **Not measured:** a hosted frontier model as a baseline, and replies from real
   people to the clarifying question.
@@ -702,16 +740,16 @@ layer it came from.
 
 ### Tests
 
-2,039 tests: 1,175 in `tests/` and 864 across the 48 `scripts/` folders that
+2,063 tests: 1,175 in `tests/` and 888 across the 48 `scripts/` folders that
 have tests, each folder in its own pytest process.
 
-- With the dataset, the training packages and Neovim present, 2,030 pass and
+- With the dataset, the training packages and Neovim present, 2,054 pass and
   9 skip by design.
-- In a fresh clone there is no dataset, so 1,937 pass and 89 skip (its 14
+- In a fresh clone there is no dataset, so 1,961 pass and 89 skip (its 14
   checks of reference cases become one skip). Ten of the tests that pass need a
   model's tokenizer in the local cache, and skip without it.
-- In a fresh clone with only `requirements-dev.txt`, 1,790 pass and 219 skip,
-  or 1,839 and 170 with Neovim installed. The 98 tests that need the training
+- In a fresh clone with only `requirements-dev.txt`, 1,810 pass and 223 skip,
+  or 1,863 and 170 with Neovim installed. The 98 tests that need the training
   packages skip too. Two test files skip whole and count as one skip each, so
   the total is lower.
 
