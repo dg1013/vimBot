@@ -65,19 +65,37 @@ class Bridge:
     """Outside the box: a socket that gives each connection a tool server of its own.
 
     `folder` is the socket's folder, to be shared with the box for writing, and
-    `path` the socket in it. The server's standard error goes to `log`."""
+    `path` the socket in it. The servers' standard error goes to the file `log`.
+
+    That file is opened here, once, and every server is handed the same open file. It
+    is never opened by its name again. The log usually lies in a folder the box can
+    write to, so that the editor in it can read the log, and what runs in the box can
+    then put a link in the log's place. A server started later, were the name opened
+    for it again, would write its errors through that link, to any file the caller can
+    write: from outside the box, where nothing stops it. So make the Bridge before
+    anything runs in the box. A name that is already a link is refused."""
 
     def __init__(self, command, log=None):
-        self.command, self.log = list(command), log
-        base = tempfile.gettempdir()
-        if len(base) > 40:              # a socket's path may be no longer than about 100 bytes
-            base = "/tmp"
-        self.folder = tempfile.mkdtemp(prefix="vimbot-", dir=base)
-        self.path = os.path.join(self.folder, "server")
+        self.command = list(command)
+        self._log = None
+        if log is not None:
+            self._log = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                0o600)
         self._servers, self._closed = [], False
-        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._listener.bind(self.path)
-        self._listener.listen(4)
+        self._lock = threading.Lock()   # held while a server is started, and while closing begins
+        try:
+            base = tempfile.gettempdir()
+            if len(base) > 40:          # a socket's path may be no longer than about 100 bytes
+                base = "/tmp"
+            self.folder = tempfile.mkdtemp(prefix="vimbot-", dir=base)
+            self.path = os.path.join(self.folder, "server")
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._listener.bind(self.path)
+            self._listener.listen(4)
+        except BaseException:
+            if self._log is not None:
+                os.close(self._log)
+            raise
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self):
@@ -89,14 +107,13 @@ class Bridge:
             threading.Thread(target=self._serve, args=(link,), daemon=True).start()
 
     def _serve(self, link):
-        log = open(self.log, "ab") if self.log else subprocess.DEVNULL
-        try:
+        with self._lock:                # so close() knows of every server, and none starts after it:
+            if self._closed:            # the log's descriptor is closed by then, and its number
+                link.close()            # may by now belong to another file
+                return
             server = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=log)
-        finally:
-            if self.log:
-                log.close()
-        self._servers.append(server)
+                                      stderr=subprocess.DEVNULL if self._log is None else self._log)
+            self._servers.append(server)
 
         def down():                     # the server's answers, to the box
             try:
@@ -128,9 +145,10 @@ class Bridge:
             pass
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         self._listener.close()
         for server in self._servers:
             try:
@@ -142,6 +160,8 @@ class Bridge:
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+        if self._log is not None:
+            os.close(self._log)
         shutil.rmtree(self.folder, ignore_errors=True)
 
     def __enter__(self):

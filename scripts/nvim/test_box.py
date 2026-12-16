@@ -6,6 +6,8 @@ Each test has a Neovim inside the box reach for something it must not have, and
 then looks from outside:
 - it sees the plugin and its work folder, and nothing else of the repository or
   of the home folder;
+- of a Neovim installed outside /usr it sees the executable and its runtime
+  folders, and nothing of the folder they are in;
 - it can write to its work folder and to nowhere on the machine;
 - it has no network, no view of the machine's processes and none of the caller's
   environment;
@@ -16,13 +18,22 @@ then looks from outside:
 
 A probe never harms anything if the box should fail: all it tries is to create a
 new, empty, uniquely named file, and the test removes any it finds.
+
+The launcher (try_in_box.py) and the bridge are tested here too: the copy that
+is edited keeps its contents whatever its name, and the tool server's log is
+opened once, so a link put in its place inside the box leads nowhere. The last
+tests are about the check itself: an old Neovim, or one without its runtime
+files, is a reason to skip, and where Neovim was installed for these tests
+(the workflow) a box that does not start fails the run.
 """
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -75,11 +86,102 @@ finish()
     assert obs["sees"] == {"plugin": True, "work": True, "core": False, "server": False,
                            "outer_process": False}
     # of the home folder, only the folders that lead to what was shared
-    shared = [HERE, tmp_path, pathlib.Path(box.nvim()).parents[1]]
+    shared = [HERE, tmp_path] + [pathlib.Path(path) for path in box.editor_files(box.nvim())]
     leads = {p.relative_to(HOME).parts[0] for p in shared if HOME in p.parents}
     assert set(obs["home"]) <= leads
     assert obs["processes"] <= 4 and obs["hostname"] == "box"
     assert obs["env"] == {"canary": False, "home": str(tmp_path), "path": "/usr/bin:/bin", "user": False}
+
+
+@needs_box
+def test_of_a_neovim_in_a_home_folder_the_box_holds_its_own_files_and_nothing_beside_them(
+        tmp_path, tmp_path_factory, monkeypatch):
+    """A Neovim at ~/bin/nvim. Two folders up from that executable is the home folder itself,
+    and a box that shared it would let whatever runs inside read every file in it."""
+    asked = tmp_path / "asked"
+    asked.mkdir()
+    obs, _ = drive(asked, [], "obs.runtime = vim.env.VIMRUNTIME\nfinish()\n")
+    runtime = pathlib.Path(obs["runtime"])                             # <somewhere>/share/nvim/runtime
+    home = tmp_path_factory.mktemp("home")                             # not in the work folder, which is shared whole
+    (home / "bin").mkdir()
+    shutil.copy2(box.nvim(), home / "bin" / "nvim")
+    (home / "bin" / "another-tool").write_text("#!/bin/sh\n")
+    (home / "share" / "another-program").mkdir(parents=True)
+    (home / "share" / "another-program" / "history.txt").write_text("private\n")
+    (home / "share" / "nvim").symlink_to(runtime.parent, target_is_directory=True)
+    (home / "notes.txt").write_text("private\n")
+    monkeypatch.setenv("PATH", "%s%s%s" % (home / "bin", os.pathsep, os.environ["PATH"]))
+    assert box.nvim() == str(home / "bin" / "nvim")
+    work = tmp_path / "work"
+    work.mkdir()
+    obs, _ = drive(work, [], """
+local function names(path)
+  local ok, found = pcall(vim.fn.readdir, path)
+  if not ok then return false end
+  table.sort(found)
+  return found
+end
+obs.editor = vim.v.progpath
+obs.home, obs.bin, obs.share = names(P.home), names(P.home .. "/bin"), names(P.home .. "/share")
+obs.notes = vim.uv.fs_stat(P.home .. "/notes.txt") ~= nil
+obs.runtime = (pcall(require, "vim.ui"))
+finish()
+""", home=str(home))
+    assert obs["editor"] == str(home / "bin" / "nvim")                 # it is this Neovim that ran
+    assert obs["home"] == ["bin", "share"] and obs["notes"] is False   # the home folder's own files are not there
+    assert obs["bin"] == ["nvim"] and obs["share"] == ["nvim"]         # nor what lies beside Neovim's
+    assert obs["runtime"] is True                                      # and it still has what it needs
+
+
+def tree(root, *paths):
+    """Make these files, and these folders (a name that ends in a slash), under `root`."""
+    for path in paths:
+        target = root / path
+        if path.endswith("/"):
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("")
+
+
+ARCHIVE = "h/.local/opt/nvim-linux-x86_64"      # a release archive unpacked under the home folder
+
+
+@pytest.mark.parametrize("made, editor, shared", [
+    # the layout the workflow installs: only Neovim's own three paths, not the rest of the archive
+    ([ARCHIVE + "/bin/nvim", ARCHIVE + "/share/nvim/runtime/", ARCHIVE + "/lib/nvim/parser/", ARCHIVE + "/share/man/",
+      "h/.local/share/another-program/"],
+     ARCHIVE + "/bin/nvim", [ARCHIVE + "/bin/nvim", ARCHIVE + "/share/nvim", ARCHIVE + "/lib/nvim"]),
+    # installed with the home folder as its prefix
+    (["h/bin/nvim", "h/share/nvim/runtime/", "h/lib/nvim/", "h/share/another-program/", "h/notes.txt"],
+     "h/bin/nvim", ["h/bin/nvim", "h/share/nvim", "h/lib/nvim"]),
+    # a lone executable in ~/bin, and one in ~/.local/bin, where programs keep their data
+    (["h/bin/nvim", "h/notes.txt"], "h/bin/nvim", ["h/bin/nvim"]),
+    (["h/.local/bin/nvim", "h/.local/share/another-program/"], "h/.local/bin/nvim", ["h/.local/bin/nvim"]),
+    # not in a folder named bin: what lies beside it is not taken for its runtime
+    (["h/nvim", "h/share/nvim/"], "h/nvim", ["h/nvim"]),
+])
+def test_of_a_neovim_outside_usr_only_the_executable_and_its_runtime_folders_are_shared(
+        tmp_path, monkeypatch, made, editor, shared):
+    tree(tmp_path, *made)
+    editor = str(tmp_path / editor)
+    want = [str(tmp_path / path) for path in shared]
+    assert box.editor_files(editor) == want
+    monkeypatch.setattr(box, "nvim", lambda: editor)
+    line = box.command(["nvim"], "/work")
+    read_only = [line[i + 1] for i, word in enumerate(line) if word == "--ro-bind"]
+    assert [path for path in read_only if path.startswith(str(tmp_path))] == want
+    for path in read_only:                               # the home folder is not shared, nor a folder it is in
+        assert pathlib.Path(path) not in (tmp_path / "h" / "a-file").parents
+
+
+@pytest.mark.parametrize("editor", ["/usr/bin/nvim", "/usr/local/bin/nvim"])
+def test_a_neovim_under_usr_needs_nothing_more_in_the_box(monkeypatch, editor):
+    assert box.editor_files(editor) == [] and box.editor_files(None) == []
+    monkeypatch.setattr(box, "nvim", lambda: None)
+    without = box.command(["nvim"], "/work")
+    monkeypatch.setattr(box, "nvim", lambda: editor)
+    assert box.command(["nvim"], "/work") == without    # /usr is in the box already, and nothing is added
 
 
 @needs_box
@@ -202,7 +304,7 @@ end))
     server = [sys.executable, str(HERE / "fake_server.py"), str(script), str(log)]
     with bridge.Bridge(server) as link:
         line = try_in_box.editor_command(work, copy, link.path, link.folder, max_lines=19)
-        at = line.index(box.nvim()) + 1
+        at = line.index(box.nvim(), line.index("--")) + 1       # after the box's own words, which name it too
         line[at:at] = ["--headless", "-c", "lua dofile([==[%s]==])" % driver]
         subprocess.run(line, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert "bwrap" in line and "--unshare-net" in line
@@ -211,6 +313,123 @@ end))
     assert asked[-1]["params"]["arguments"]["buffer"] == "milk\n\neggs\n"
     assert copy.read_text() == original.read_text() == "milk\n\neggs\n"  # nothing ran, nothing changed
     assert not pathlib.Path(link.folder).exists()                      # the socket's folder is gone
+
+
+# A stand-in server that writes a line to its standard error on starting, as the real one does.
+NOISY_SERVER = ("import runpy, sys; sys.stderr.write('the server started\\n'); sys.stderr.flush(); "
+                "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+@needs_box
+@pytest.mark.parametrize("name", ["init.lua", "server.log"])
+def test_a_file_named_like_one_of_the_launchers_own_opens_with_its_own_contents(tmp_path, name):
+    """The launcher keeps an init.lua and a server.log in the work folder. A copy put beside them
+    under the same name was that file: a file called init.lua opened showing the launcher's
+    settings, and one called server.log would have had the server's errors added to it."""
+    import json
+    import bridge
+    import try_in_box
+    text = "-- settings of my own\nvim.opt.number = true\n"
+    original = tmp_path / "mine" / name
+    original.parent.mkdir()
+    original.write_text(text, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    copy = try_in_box.prepare(str(original), work)
+    script, asked = tmp_path / "script.json", tmp_path / "asked.jsonl"
+    script.write_text(json.dumps({"results": []}), encoding="utf-8")
+    driver = work / "driver.lua"
+    driver.write_text("""
+local timer, waited = vim.uv.new_timer(), 0
+timer:start(10, 10, vim.schedule_wrap(function()
+  waited = waited + 10
+  if require("vimbot.client").status().ready or waited > 5000 then    -- the server has started
+    local f = assert(io.open("obs.json", "w"))
+    f:write(vim.json.encode({ buffer = vim.api.nvim_buf_get_lines(0, 0, -1, false),
+                              name = vim.api.nvim_buf_get_name(0), command = vim.fn.exists(":VimBot"),
+                              ready = require("vimbot.client").status().ready }))
+    f:close()
+    os.exit(0)
+  end
+end))
+""", encoding="utf-8")
+    server = [sys.executable, "-c", NOISY_SERVER, str(HERE / "fake_server.py"), str(script), str(asked)]
+    with bridge.Bridge(server, log=str(work / "server.log")) as link:          # as the launcher makes it
+        line = try_in_box.editor_command(work, copy, link.path, link.folder, max_lines=19)
+        at = line.index(box.nvim(), line.index("--")) + 1       # after the box's own words, which name it too
+        line[at:at] = ["--headless", "-c", "lua dofile([==[%s]==])" % driver]
+        subprocess.run(line, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    obs = json.loads((work / "obs.json").read_text(encoding="utf-8"))
+    assert obs["name"] == str(copy) and obs["buffer"] == text.splitlines()     # the file, as it was written
+    assert copy.read_text(encoding="utf-8") == original.read_text(encoding="utf-8") == text
+    assert obs["command"] == 2 and obs["ready"] is True                # with the launcher's settings in force
+    assert 'require("vimbot")' in (work / "init.lua").read_text(encoding="utf-8")
+    assert (work / "server.log").read_text() == "the server started\n"
+    assert copy == work / try_in_box.COPY_FOLDER / name and [p.name for p in copy.parent.iterdir()] == [name]
+
+
+def test_the_sample_text_gets_a_folder_of_its_own_too(tmp_path):
+    import try_in_box
+    copy = try_in_box.prepare(None, tmp_path)
+    assert copy == tmp_path / try_in_box.COPY_FOLDER / "sample.txt" and copy.read_text() == try_in_box.SAMPLE
+    assert sorted(p.name for p in tmp_path.iterdir()) == [try_in_box.COPY_FOLDER]
+
+
+# A server for the bridge's own tests: a line on its standard error, then one on its standard
+# output, which the bridge passes on. Whoever has read the second knows the first was written.
+TALKATIVE = ("import sys; sys.stderr.write('the server started\\n'); sys.stderr.flush(); "
+             "sys.stdout.write('ready\\n'); sys.stdout.flush(); sys.stdin.read()")
+
+
+def one_connection(path):
+    """Connect to the bridge as the box's side does, wait for the server's first line, and leave."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
+        link.settimeout(30)
+        link.connect(path)
+        assert link.recv(64) == b"ready\n"
+
+
+def test_the_servers_log_is_opened_once_and_never_again_by_its_name(tmp_path):
+    """The log lies in a folder the box can write to. Opened by its name for every connection,
+    a link put in its place from inside the box sent the next server's errors to whatever file
+    the link named: written from outside the box, with everything the caller may write."""
+    import bridge
+    folder = tmp_path / "work"
+    folder.mkdir()
+    mine = tmp_path / "mine.txt"                         # stands for any file of the caller's
+    mine.write_text("mine\n")
+    log = folder / "server.log"
+    with bridge.Bridge([sys.executable, "-c", TALKATIVE], log=str(log)) as link:
+        one_connection(link.path)
+        log.rename(folder / "moved.log")                 # what a command in the box can do:
+        log.symlink_to(mine)                             # the log's name now leads out of the folder
+        one_connection(link.path)
+    assert mine.read_text() == "mine\n"                  # nothing went through the link
+    assert (folder / "moved.log").read_text() == "the server started\n" * 2    # both servers wrote to the one file
+    assert not pathlib.Path(link.folder).exists()
+
+
+def test_a_log_whose_name_is_already_a_link_is_refused(tmp_path):
+    import bridge
+    mine = tmp_path / "mine.txt"
+    mine.write_text("mine\n")
+    (tmp_path / "server.log").symlink_to(mine)
+    before = set(pathlib.Path(tempfile.gettempdir()).glob("vimbot-*"))
+    with pytest.raises(OSError):
+        bridge.Bridge([sys.executable, "-c", TALKATIVE], log=str(tmp_path / "server.log"))
+    assert mine.read_text() == "mine\n"
+    assert set(pathlib.Path(tempfile.gettempdir()).glob("vimbot-*")) == before      # and no socket was left behind
+
+
+def test_a_bridge_that_is_closed_starts_no_more_servers(tmp_path):
+    """Once closed, the log's descriptor is gone and its number may belong to another file."""
+    import bridge
+    link = bridge.Bridge([sys.executable, "-c", TALKATIVE], log=str(tmp_path / "server.log"))
+    link.close()
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        link._serve(theirs)                              # a connection that was accepted just before the close
+    assert link._servers == [] and (tmp_path / "server.log").read_text() == ""
 
 
 def in_box(tmp_path, argv, **options):
@@ -333,3 +552,64 @@ def test_the_box_says_why_it_cannot_be_used(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "prlimit" else "/usr/bin/" + name)
     assert box.unavailable() == "util-linux is not installed"
     box.unavailable.cache_clear()                       # the next caller asks the machine again
+
+
+class Ran:
+    """What subprocess.run returns, for a Neovim that is not there to be started."""
+
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+
+@pytest.mark.parametrize("ran, reason, version", [
+    (Ran("NVIM 0.13.0 runtime=true\n"), None, "0.13.0"),
+    (Ran("NVIM 0.10.0 runtime=true\n"), None, "0.10.0"),
+    # the packaged Neovim of an older release: a reason to skip, where the tests would otherwise fail one by one
+    (Ran("NVIM 0.6.1 runtime=true\n"), "Neovim 0.10 or later is needed, and /opt/n/bin/nvim is 0.6.1", "0.6.1"),
+    # an executable that came without its runtime files, or whose files the box does not hold
+    (Ran("NVIM 0.13.0 runtime=false\n"), "Neovim 0.13.0 started in the box without its runtime files", "0.13.0"),
+    (Ran("", "bwrap: No permissions to create new namespace", 1),
+     "the box could not be started: bwrap: No permissions to create new namespace", None),
+    (Ran("", "", 137), "the box could not be started: exit 137", None),
+])
+def test_what_started_in_the_box_decides_whether_it_can_be_used(monkeypatch, ran, reason, version):
+    monkeypatch.setattr(shutil, "which", lambda name: "/opt/n/bin/nvim" if name == "nvim" else "/usr/bin/" + name)
+    monkeypatch.setattr(box.subprocess, "run", lambda *args, **kwargs: ran)
+    said, started = box.start()
+    assert started == version
+    assert said is None if reason is None else said.startswith(reason)
+
+
+def test_the_check_ends_with_status_1_and_the_reason_when_the_box_cannot_be_used(monkeypatch, capsys):
+    """For the workflow, which installs Neovim itself: there the tests' skipping is not an answer."""
+    monkeypatch.setattr(box, "start", lambda: ("Neovim is not installed", None))
+    assert box.main() == 1
+    assert capsys.readouterr().err == "the plugin's box cannot be used here: Neovim is not installed\n"
+    monkeypatch.setattr(box, "start", lambda: (None, "0.13.0"))
+    monkeypatch.setattr(box, "nvim", lambda: "/opt/n/bin/nvim")
+    assert box.main() == 0
+    assert capsys.readouterr().out == "Neovim 0.13.0 starts in the plugin's box: /opt/n/bin/nvim\n"
+
+
+@needs_box
+def test_the_check_run_as_the_workflow_runs_it():
+    run = subprocess.run([sys.executable, str(HERE / "box.py")], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and run.stderr == ""
+    assert re.fullmatch(r"Neovim \d+\.\d+\.\d+ starts in the plugin's box: %s\n" % re.escape(box.nvim()), run.stdout)
+
+
+def test_the_workflow_starts_neovim_in_the_box_before_it_runs_the_tests():
+    """The workflow installs Neovim for these tests, so there a box that does not start has to
+    fail the run. Left to the tests it is fifty skips, and a run that reports nothing wrong."""
+    yaml = pytest.importorskip("yaml")
+    workflow = REPO / ".github" / "workflows" / "tests.yml"
+    if not workflow.exists():
+        pytest.skip("this copy has no workflow")
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["tests"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+    installed = next(i for i, run in enumerate(runs) if "nvim-linux-x86_64" in run)
+    checked = next(i for i, run in enumerate(runs) if "scripts/nvim/box.py" in run)
+    tested = next(i for i, run in enumerate(runs) if "scripts/run_tests.py" in run)
+    assert installed < checked < tested
+    assert runs[checked].split() == ["python", "scripts/nvim/box.py"]      # nothing that could hide its status

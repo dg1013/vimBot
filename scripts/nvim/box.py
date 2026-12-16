@@ -6,7 +6,8 @@ the person running the tests is allowed to do. So Neovim is never started on the
 machine itself here. It runs in a bubblewrap box that holds
 
     /usr                    read-only: the system's programs and libraries
-    Neovim's own folder     read-only, when it is not under /usr
+    Neovim's own files      read-only, when it is not under /usr: the executable
+                            and its runtime folders, never the folder they are in
     this folder             read-only: the plugin and the stand-in server
     one work folder         the only place on the machine that can be written to
 
@@ -26,12 +27,19 @@ hardened one, and this file does not touch it.
 
     command(argv, work)     the command line that runs argv in the box
     unavailable()           why the box cannot be used here, or None
+
+    python3 scripts/nvim/box.py     start Neovim in the box once and say what
+                                    started; exit status 1, with the reason,
+                                    when the box cannot be used here
 """
 import functools
 import os
 import pathlib
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -59,6 +67,19 @@ PROCESSES = 64              # processes and threads, all of the box's together
 
 _ROOT_LINKS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
 
+# What a Neovim installed outside /usr keeps beside its executable <prefix>/bin/nvim
+# and needs at run time: its runtime files, and the parsers it ships with.
+_RUNTIME_FOLDERS = ("share/nvim", "lib/nvim", "lib64/nvim")
+
+# The oldest Neovim the plugin runs on, and what one started in the box is asked:
+# its version, and whether its runtime files came with it (vim.ui is one of them,
+# and the plugin's question to the user goes through it).
+OLDEST = (0, 10)
+PROBE = ('lua local v = vim.fn.api_info().version; '
+         'io.stdout:write(("NVIM %d.%d.%d runtime=%s\\n"):format(v.major, v.minor, v.patch, '
+         'tostring((pcall(require, "vim.ui"))))); io.stdout:flush()')
+_ANSWER = re.compile(r"^NVIM (\d+)\.(\d+)\.(\d+) runtime=(true|false)$", re.M)
+
 
 def nvim():
     """The real path of the Neovim on PATH, or None."""
@@ -68,6 +89,26 @@ def nvim():
 
 def _under(path, folder):
     return os.path.commonpath([path, folder]) == folder
+
+
+def editor_files(editor):
+    """What the box shares of a Neovim that is not under /usr: its executable and its
+    runtime folders, each by its own path. One under /usr needs nothing: /usr is in the box.
+
+    Never the folder they are in. For an executable at ~/bin/nvim the folder two levels
+    up is the home folder, and for one at ~/.local/bin/nvim it is ~/.local, where
+    programs keep their data: sharing it would let whatever runs in the box read all of
+    it. So the runtime folders are looked for only where an installation puts them,
+    beside a folder named bin, and an executable found anywhere else is shared alone."""
+    if editor is None or _under(editor, "/usr"):
+        return []
+    files = [editor]
+    folder = os.path.dirname(editor)
+    if os.path.basename(folder) == "bin":
+        prefix = os.path.dirname(folder)
+        files += [path for path in (os.path.join(prefix, part) for part in _RUNTIME_FOLDERS)
+                  if os.path.isdir(path)]
+    return files
 
 
 def command(argv, work, rw=(), env=None, terminal=False, cpu_seconds=CPU_SECONDS):
@@ -98,10 +139,8 @@ def command(argv, work, rw=(), env=None, terminal=False, cpu_seconds=CPU_SECONDS
             box += ["--ro-bind", path, path]
     box += ["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", SCRATCH]
-    editor = nvim()
-    if editor and not _under(editor, "/usr"):
-        root = str(pathlib.Path(editor).parents[1])     # <root>/bin/nvim, <root>/share/nvim
-        box += ["--ro-bind", root, root]
+    for path in editor_files(nvim()):
+        box += ["--ro-bind", path, path]
     box += ["--ro-bind", str(HERE), str(HERE), "--bind", work, work]
     for folder in rw:
         box += ["--bind", str(folder), str(folder)]
@@ -122,27 +161,62 @@ def command(argv, work, rw=(), env=None, terminal=False, cpu_seconds=CPU_SECONDS
     return limits + box + ["--"] + inside
 
 
-@functools.lru_cache(maxsize=None)
-def unavailable():
-    """Why the box cannot be used on this machine, or None when it can.
+def start():
+    """Start Neovim once in the box. Returns (why the box cannot be used on this machine,
+    or None when it can; the version of the Neovim that started, or None).
 
-    Tried, not assumed: bubblewrap being installed does not mean it may create
-    the namespaces, so one box is started and asked to run Neovim."""
+    Tried, not assumed. bubblewrap being installed does not mean it may create the
+    namespaces, and Neovim being on PATH does not mean the box holds all it needs. So
+    one box is started, and the Neovim in it reports its version and whether a module
+    of its runtime files loads. The tests need both, and `nvim --version` shows only
+    the first."""
     editor = nvim()
     if editor is None:
-        return "Neovim is not installed"
+        return "Neovim is not installed", None
     for tool, package in (("bwrap", "bubblewrap"), ("prlimit", "util-linux")):
         if shutil.which(tool) is None:
-            return "%s is not installed" % package
+            return "%s is not installed" % package, None
     if not os.path.exists(PYTHON):
-        return "%s is missing" % PYTHON
-    import tempfile
+        return "%s is missing" % PYTHON, None
+    argv = [editor, "--clean", "--headless", "-n", "-c", PROBE, "-c", "qa!"]
     with tempfile.TemporaryDirectory(prefix="vimbot-box-") as work:
         try:
-            run = subprocess.run(command([editor, "--version"], work), stdin=subprocess.DEVNULL,
+            run = subprocess.run(command(argv, work), stdin=subprocess.DEVNULL,
                                  capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return "the box could not be started: %s" % exc
-    if run.returncode != 0 or not run.stdout.startswith("NVIM"):
-        return "the box could not be started: %s" % (run.stderr.strip() or "exit %d" % run.returncode)
-    return None
+            return "the box could not be started: %s" % exc, None
+    answer = _ANSWER.search(run.stdout)
+    if run.returncode != 0 or answer is None:
+        said = run.stderr.strip() or run.stdout.strip() or "exit %d" % run.returncode
+        return "the box could not be started: %s" % said, None
+    version = tuple(int(part) for part in answer.groups()[:3])
+    text = "%d.%d.%d" % version
+    if version[:2] < OLDEST:
+        return "Neovim %d.%d or later is needed, and %s is %s" % (OLDEST + (editor, text)), text
+    if answer.group(4) != "true":
+        return ("Neovim %s started in the box without its runtime files: the box holds them for "
+                "an installation under /usr, or for one laid out as <prefix>/bin/nvim with "
+                "<prefix>/share/nvim, and %s is neither" % (text, editor)), text
+    return None, text
+
+
+@functools.lru_cache(maxsize=None)
+def unavailable():
+    """Why the box cannot be used on this machine, or None when it can. Asked once."""
+    return start()[0]
+
+
+def main():
+    """Say whether Neovim starts in the box here. For a machine that Neovim was installed on
+    for these tests: there a box that does not start is a failure, where the tests alone
+    would skip and report nothing wrong."""
+    reason, version = start()
+    if reason:
+        print("the plugin's box cannot be used here: %s" % reason, file=sys.stderr)
+        return 1
+    print("Neovim %s starts in the plugin's box: %s" % (version, nvim()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

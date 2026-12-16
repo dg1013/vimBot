@@ -86,5 +86,14 @@ jobs:
           cat "$RUNNER_TEMP/after.txt"
           grep --fixed-strings --line-regexp 'state("done")' "$RUNNER_TEMP/after.txt"
 
+      # The plugin's tests run Neovim in a box of their own, not the one above, and
+      # they skip when that box cannot be used. On a machine without Neovim that
+      # is right. This job installed Neovim for them, so here a box that does not
+      # start is a failure: left to the tests it would be fifty skips and a run
+      # that reports nothing wrong. The step starts Neovim in that box, checks its
+      # version and its runtime files, and ends with status 1 and the reason.
+      - name: Check that Neovim starts in the plugin's box
+        run: python scripts/nvim/box.py
+
       - name: Run the tests
         run: python scripts/run_tests.py

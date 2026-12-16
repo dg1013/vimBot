@@ -13,7 +13,13 @@ The tool server runs outside the box with this interpreter, as it does in use, s
 it needs its packages and the model's endpoint (scripts/serve). bridge.py joins the
 two. The server's log is `server.log` in the work folder, which Neovim can open.
 
-When Neovim exits, the work folder is kept and its path printed.
+The work folder holds the launcher's own files (its init.lua, the server's log,
+Neovim's state) and, in a folder of its own, the copy:
+
+    <work>/init.lua  server.log  xdg/       the launcher's
+    <work>/copy/<the file's name>           the copy that is edited
+
+When Neovim exits, the work folder is kept and the copy's path printed.
 """
 import argparse
 import pathlib
@@ -30,6 +36,7 @@ import box                          # noqa: E402
 from bridge import Bridge           # noqa: E402
 
 SAMPLE = "milk\n\neggs\n\nbread\n"
+COPY_FOLDER = "copy"                # in the work folder: it holds the copy and nothing else
 
 INIT = """\
 vim.opt.rtp:prepend([==[{plugin}]==])
@@ -42,8 +49,15 @@ require("vimbot").setup({{
 
 
 def prepare(source, work):
-    """The copy that will be edited, in the work folder."""
-    copy = pathlib.Path(work) / (pathlib.Path(source).name if source else "sample.txt")
+    """The copy that will be edited, in a folder of its own inside the work folder.
+
+    Not beside the launcher's files. There a file named like one of them is the same
+    file: a copy called init.lua was overwritten with the launcher's settings before
+    Neovim opened it, and one called server.log would have had the server's errors
+    added to it. In its own folder a copy can have any name."""
+    folder = pathlib.Path(work) / COPY_FOLDER
+    folder.mkdir()
+    copy = folder / (pathlib.Path(source).name if source else "sample.txt")
     if source:
         shutil.copyfile(source, copy)
     else:
