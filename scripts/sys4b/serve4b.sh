@@ -23,14 +23,19 @@ MNBT4B=${MNBT4B:-4096}
 CG4B=${CG4B:-"1 2 4 8 16 32"}
 MAXLEN4B=${MAXLEN4B:-2400}
 PY=$HOME/miniconda3/envs/vimBot/bin/python
-mkdir -p "$OUT"
-. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid; ep_free / ep_up
-export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
+# The arguments are checked before anything is made: a call that is refused leaves no folder behind.
+case "${1:-start}" in
+  start|stop) ;;
+  *) echo "serve4b.sh start|stop served|base"; exit 2 ;;
+esac
 case "$WHICH" in
   served) PORT=8011; NAME=qwen3.5-4b-served ;;
   base) PORT=8016; NAME=qwen3.5-4b-base ;;
   *) echo "serve4b.sh: served or base, not $WHICH"; exit 2 ;;
 esac
+mkdir -p "$OUT"
+. scripts/serve/pidfile.sh           # pid_save / pid_stop: never signal a reused pid; ep_free / ep_up
+export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_OFFLINE=1
 PID=$OUT/vllm_$WHICH.pid
 LOG=$OUT/vllm_$WHICH.log
 
@@ -66,5 +71,4 @@ case "${1:-start}" in
     pid_stop "$PID" 10
     sleep 5; echo "stopped $WHICH: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
     ;;
-  *) echo "serve4b.sh start|stop served|base"; exit 2 ;;
 esac

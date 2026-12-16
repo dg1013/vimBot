@@ -206,14 +206,22 @@ def test_the_4bs_prompts_with_examples_have_the_plans_token_counts():
 # ------------------------------------------------------------ the driver
 
 def driver(body, arm):
-    """Sources run.sh with its heavy parts stubbed, runs `body`, returns its stdout's lines."""
+    """Sources run.sh with its heavy parts stubbed, runs `body`, returns its stdout's lines.
+
+    Two of those parts are stubbed here for every test. The driver's folder for all arms (ROOT) is the
+    temporary run folder, not the real one, and what the driver does when its shell ends (stop its endpoints)
+    does nothing. Left as they are, a test that did not stub `stop_ep` itself ended by running the real
+    serve script's stop in the real run folder: that made the folder in a fresh copy of the repository, and
+    where an endpoint of a real run was up, it would have stopped it."""
     script = """
     set -u
     export RUN=$(mktemp -d)
+    export ROOT=$RUN
     export DRY=0 ARM=%s
     source %s
     PY=stubpy
     status() { echo "status $*"; }
+    cleanup() { :; }
     %s
     """ % (arm, HERE / "run.sh", body)
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30).stdout.split("\n")
@@ -259,6 +267,25 @@ def test_the_phases_reach_the_right_ports_and_the_simulator_is_never_up():
                                      "none rc=0"]
 
 
+def test_the_drivers_tests_stay_out_of_the_real_run_folder_and_stop_no_endpoint():
+    """What `driver` promises, read back from inside the sourced shell: ROOT is the temporary run folder,
+    and the function the shell runs on leaving is the stub. The serve script is replaced by a marker, so a
+    stop that got through would show."""
+    out = driver("""
+    bash() { echo "REACHED bash $*"; }
+    echo "root=$ROOT"
+    echo "run=$RUN"
+    echo -n "at exit: "; trap -p EXIT
+    declare -f cleanup | tr -d '\\n'; echo
+    """, "a")
+    said = dict(line.split("=", 1) for line in out if line.startswith(("root=", "run=")))
+    assert said["root"] == said["run"] and pathlib.Path(said["run"]).is_dir()
+    assert REPO not in pathlib.Path(said["root"]).resolve().parents             # not a folder of the repository
+    assert "at exit: trap -- 'cleanup' EXIT" in out                             # the driver's own trap is still set
+    assert any(line.replace(" ", "") == "cleanup(){:}" for line in out)         # and what it runs does nothing
+    assert not any(line.startswith("REACHED") for line in out)
+
+
 def test_the_samples_go_in_requests_of_eight_with_two_rows_in_flight():
     out = driver("""
     step() { [ "$1" = samples ] && echo "$*"; return 0; }
@@ -294,9 +321,15 @@ def test_an_unknown_arm_is_refused():
     assert done.returncode == 2
 
 
-def test_the_serve_script_refuses_an_unknown_endpoint():
-    done = subprocess.run(["bash", str(HERE / "serve4b.sh"), "start", "other"], capture_output=True, text=True, timeout=30)
-    assert done.returncode == 2
+def test_the_serve_script_refuses_an_unknown_endpoint_and_leaves_nothing_behind(tmp_path):
+    """The script checks its arguments before it makes the folder for its files. It used to make the folder
+    first, so this test left an empty run folder in every fresh copy of the repository it ran in."""
+    out = tmp_path / "out"
+    for words in (["start", "other"], ["restart", "served"]):
+        done = subprocess.run(["bash", str(HERE / "serve4b.sh"), *words], capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, OUT=str(out)))
+        assert done.returncode == 2, words
+    assert not out.exists()
 
 
 @pytest.mark.skipif(not (REPO / "configs" / "models.yaml").exists(), reason="no registry")
