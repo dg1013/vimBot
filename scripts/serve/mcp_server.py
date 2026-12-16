@@ -10,6 +10,10 @@ Tools:
     vimBot_reply(dialogue_id, reply)
         -> {"type": "command", ...}: the command after the user's answer, or "refused"
 
+Either tool answers {"type": "error", "message"} when nothing usable came back:
+the answer did not parse, the text is too long for the model, the dialogue is
+unknown, or the model endpoint did not answer.
+
 It only produces commands or a question: nothing is ever applied (the
 execution boundary). Its one execution is the sample rule's check, in the testing sandbox
 on a copy of the buffer it was sent (the 2026-10-13 exception). `paste` is
@@ -29,6 +33,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from endpoint import EndpointError                     # noqa: E402
 
 INSTRUCTIONS = (
     "vimBot translates a natural-language editing instruction into one vim command. "
@@ -37,6 +42,18 @@ INSTRUCTIONS = (
     "returns a question, put it to the user and call vimBot_reply with the dialogue_id and "
     "their answer. It never runs a command on the user's file: show the command (and its "
     "`paste` form) for the user to run.")
+
+
+def answer(call):
+    """A tool's result, with a model endpoint that does not answer as {"type": "error"}.
+
+    Left to the SDK, the client would be told only that the tool failed, and the cause
+    (the endpoint is not running, or it refused the request) would stay in this log."""
+    try:
+        return call()
+    except EndpointError as exc:
+        logging.getLogger("vimBot").warning("%s", exc)
+        return {"type": "error", "message": str(exc)}
 
 
 def build_server(roundtrip):
@@ -49,13 +66,13 @@ def build_server(roundtrip):
                              "command, or return a clarifying question to ask the user first.")
     def vimbot_translate(instruction: str, buffer: str, cursor_line: int = 1,
                          cursor_col: int = 1) -> dict[str, Any]:
-        return roundtrip.translate(instruction, buffer, (cursor_line, cursor_col))
+        return answer(lambda: roundtrip.translate(instruction, buffer, (cursor_line, cursor_col)))
 
     @server.tool(name="vimBot_reply", structured_output=True,
                  description="Give the user's answer to vimBot's clarifying question; returns "
                              "the vim command.")
     def vimbot_reply(dialogue_id: str, reply: str) -> dict[str, Any]:
-        return roundtrip.reply(dialogue_id, reply)
+        return answer(lambda: roundtrip.reply(dialogue_id, reply))
 
     return server
 

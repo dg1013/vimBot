@@ -27,6 +27,10 @@ before vim runs. The returned command is never executed, so without it a
 write, a shell escape or a script would reach the user as a line to paste.
 A refused command comes back as {"type": "refused", "reason"}, without its text.
 
+A request that cannot fit the served context is answered {"type": "error"}
+before anything is sent: the text on `translate`, the text with the reply
+on `reply`, where the question stays open for a shorter reply.
+
 This is the policy pre-registered and confirmed on test v2 on 2026-10-10
 (+5.4, p 0.001), with the prompts it was measured on. Every result carries
 its timings.
@@ -125,6 +129,20 @@ class RoundTrip:
         return dict(extra, type="command", mode=mode, command=command,
                     paste=pasteable(mode, command), completion=completion)
 
+    def _too_long(self, prompt, max_tokens, what):
+        """An error result when `prompt` and its answer cannot fit the served context,
+        else None. The model server would refuse such a request, and its refusal says
+        nothing a user can act on. An endpoint that cannot count tokens is not checked."""
+        budget = getattr(self.ep, "budget", None)
+        if budget is None:
+            return None
+        used, allowed = budget(prompt, max_tokens)
+        if used <= allowed:
+            return None
+        return {"type": "error",
+                "message": "%s too long for the model: the request is %d tokens and %d fit"
+                           % (what, used, allowed)}
+
     def _sweep(self):
         now = time.time()
         with self._lock:
@@ -138,6 +156,9 @@ class RoundTrip:
         cid = uuid.uuid4().hex[:12]
         case = self.case(instruction, buffer, cursor, cid)
         prompt = self.ep.render(messages_for_case(case))
+        too_long = self._too_long(prompt, ANSWER_MAX_TOKENS, "the text is")
+        if too_long:
+            return too_long
         direct_f = self._pool.submit(self.ep.complete, prompt, ANSWER_MAX_TOKENS)
         samples_f = self._pool.submit(self.ep.complete, prompt, ANSWER_MAX_TOKENS,
                                       temperature=1.0, n=self.k, seed=self.seed)
@@ -182,12 +203,17 @@ class RoundTrip:
             return {"type": "error", "message": "unknown or expired dialogue %r" % dialogue_id}
         t0 = time.perf_counter()
         try:
-            r = self.ep.complete(self.ep.render(turn2_messages(d["case"], d["question"], reply)),
-                                 ANSWER_MAX_TOKENS)
+            prompt = self.ep.render(turn2_messages(d["case"], d["question"], reply))
+            too_long = self._too_long(prompt, ANSWER_MAX_TOKENS, "with this reply the request is")
+            r = None if too_long else self.ep.complete(prompt, ANSWER_MAX_TOKENS)
         except Exception:
             with self._lock:
                 d["busy"] = False
             raise
+        if too_long:
+            with self._lock:
+                d["busy"] = False            # the question stays open for a shorter reply
+            return too_long
         with self._lock:
             self._dialogues.pop(dialogue_id, None)
         info = {"dialogue_id": dialogue_id, "question": d["question"], "reply": reply,

@@ -73,6 +73,12 @@ The `error` cases:
 
 - **The model's answer did not parse.** It did not fit the answer format. The
   raw text is included as `completion`.
+- **The text is too long for the model.** The request would not fit the served
+  context (2,048 tokens for the 4B, the answer included), so nothing is sent. On
+  `vimBot_reply` the same check counts the reply, and the question stays open
+  for a shorter one.
+- **The model endpoint did not answer.** It is not running, or it refused the
+  request. The message names the address and the reason.
 - **Unknown or expired dialogue.** `vimBot_reply` was called with an id that was
   never issued, was already answered, or is more than an hour old. Call
   `vimBot_translate` again.
@@ -83,6 +89,10 @@ A dialogue closes once its reply has produced an answer. If the reply fails on
 the model's side, the same reply can be sent again. Results also carry their
 timings and token counts, and a translate result carries the evidence the rule
 used: the samples and what each one did.
+
+Any MCP client can call the two tools. The Neovim plugin in
+[`../nvim/`](../nvim) is one: it sends the open buffer and the cursor, and puts
+the answer on the command line for the user to run.
 
 ## Files
 
@@ -186,6 +196,7 @@ python3 scripts/run_tests.py scripts/serve
 
 No GPU and no dataset. The tests cover the prompt rendering, the rule on real
 executions (agreement answers, disagreement asks, failed samples count against
-agreement), the reply and its expiry, refusal of out-of-scope commands, the
-merge marker and the safe stop. Tests that need the training packages skip
+agreement), the reply and its expiry, refusal of out-of-scope commands, the two
+typed errors for a text that is too long and an endpoint that does not answer,
+the merge marker and the safe stop. Tests that need the training packages skip
 without them, and one downloads the model's tokenizer.

@@ -44,6 +44,15 @@ class Endpoint:
         return self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                             **self.kwargs) + prefill
 
+    def budget(self, text, max_tokens):
+        """(tokens in `text`, the most that fit beside `max_tokens` of answer).
+
+        The server refuses a request whose prompt and answer together pass its context
+        length, which serve.sh takes from the registry's max_seq_len. The prompt is
+        counted the way the completions endpoint tokenizes it, special tokens on."""
+        used = len(self.tok(text)["input_ids"])
+        return used, self.reg.get("max_seq_len", 2048) - max_tokens
+
     def complete(self, text, max_tokens, temperature=0.0, n=1, stop=None, seed=None):
         """{"texts": [...], "output_tokens": [...], "prompt_tokens": int, "latency_s": float}.
 

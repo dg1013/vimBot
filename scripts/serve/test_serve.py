@@ -12,7 +12,9 @@ evaluate.score -> run_vim), so the rule is tested on real executions:
   expired dialogue is refused without waiting for a sweep;
 - a command outside the editing scope is refused, on both paths, without its text;
 - the sandbox gets the settings file's timeout;
-- the MCP tools round-trip in process.
+- the MCP tools round-trip in process;
+- a text too long for the served context, and an endpoint that does not answer,
+  come back as typed errors a client can show.
 """
 import asyncio
 import pathlib
@@ -236,3 +238,92 @@ def test_a_refused_sample_keeps_its_count_and_reason_and_loses_its_text():
     assert {"mode": "ex", "n": 1, "status": "refused", "reason": "shell command"} in ev["commands"]
     assert {"mode": "ex", "command": "s/a/b/", "n": 2, "status": "ok"} in ev["commands"]
     assert "MARKER" not in json.dumps(ev)
+
+
+class CountingEndpoint(ScriptedEndpoint):
+    """Counts a prompt's characters as its tokens, with room for `allowed` of them."""
+
+    def __init__(self, allowed, **kw):
+        super().__init__(**kw)
+        self.allowed = allowed
+
+    def budget(self, text, max_tokens):
+        return len(text), self.allowed
+
+
+def test_a_text_too_long_for_the_model_is_an_error_before_any_request():
+    rt = RT.RoundTrip(CountingEndpoint(allowed=150), samples=8, max_agree=5)
+    out = rt.translate("Rename the first word", BUFFER * 40)
+    assert out["type"] == "error" and "the text is too long for the model" in out["message"]
+    assert rt.ep.calls == []                                   # nothing reached the model
+    assert rt.translate("Rename the first word", BUFFER)["type"] == "command"   # a short one fits
+
+
+def test_a_reply_too_long_for_the_model_leaves_the_question_open():
+    ep = CountingEndpoint(allowed=150, samples=["ex: s/alpha/x/"] * 4 + ["ex: s/beta/y/"] * 4)
+    rt = RT.RoundTrip(ep, samples=8, max_agree=5)
+    q = rt.translate("Change a word", BUFFER)
+    assert q["type"] == "question"
+    out = rt.reply(q["dialogue_id"], "the second one, " * 20)
+    assert out["type"] == "error" and "too long for the model" in out["message"]
+    assert not [c for c in ep.calls if c[0] == "turn2"]        # the reply never reached the model
+    done = rt.reply(q["dialogue_id"], "the second")              # a shorter reply still can
+    assert done["type"] == "command" and done["command"] == "s/beta/x/"
+
+
+def test_an_endpoint_without_a_token_count_is_not_checked():
+    assert not hasattr(ScriptedEndpoint, "budget")
+    assert _rt().translate("Rename the first word", BUFFER * 4000)["type"] == "command"
+
+
+def test_the_endpoint_counts_what_the_served_context_holds():
+    pytest.importorskip("transformers")
+    import endpoint
+    from prompt import messages_for_case
+    ep = endpoint.load("qwen3.5-4b", "http://127.0.0.1:1")     # a closed port: nothing is sent
+    case = RT.RoundTrip.case("Rename the first word", BUFFER, (1, 1), "x")
+    used, allowed = ep.budget(ep.render(messages_for_case(case)), RT.ANSWER_MAX_TOKENS)
+    assert allowed == ep.reg["max_seq_len"] - RT.ANSWER_MAX_TOKENS and 0 < used < allowed
+    longer, _ = ep.budget(ep.render(messages_for_case(dict(case, buffer_before=BUFFER * 2))),
+                          RT.ANSWER_MAX_TOKENS)
+    assert longer > used
+    out = RT.RoundTrip(ep).translate("Rename the first word", BUFFER * 2000)
+    assert out["type"] == "error" and "too long for the model" in out["message"]
+
+
+class DownEndpoint(ScriptedEndpoint):
+    """A model server that is not running."""
+
+    def complete(self, text, max_tokens, **kw):
+        import endpoint
+        raise endpoint.EndpointError("the model endpoint at http://127.0.0.1:1/v1/completions "
+                                     "did not answer: connection refused")
+
+
+def test_an_endpoint_that_does_not_answer_is_a_typed_error_from_a_tool():
+    import endpoint
+    import mcp_server
+    rt = RT.RoundTrip(DownEndpoint(), samples=8, max_agree=5)
+    with pytest.raises(endpoint.EndpointError):                 # the round trip itself still raises
+        rt.translate("Rename the first word", BUFFER)
+    out = mcp_server.answer(lambda: rt.translate("Rename the first word", BUFFER))
+    assert out == {"type": "error", "message": "the model endpoint at "
+                   "http://127.0.0.1:1/v1/completions did not answer: connection refused"}
+    with pytest.raises(ZeroDivisionError):                      # any other fault is not hidden
+        mcp_server.answer(lambda: 1 / 0)
+
+
+def test_an_endpoint_that_does_not_answer_reaches_an_mcp_client_as_a_result():
+    pytest.importorskip("mcp")
+    from mcp.client.client import Client
+    import mcp_server
+    server = mcp_server.build_server(RT.RoundTrip(DownEndpoint(), samples=8, max_agree=5))
+
+    async def go():
+        async with Client(server) as client:
+            return await client.call_tool("vimBot_translate",
+                                          {"instruction": "Change a word", "buffer": BUFFER})
+    result = asyncio.run(go())
+    assert not result.is_error
+    assert result.structured_content["type"] == "error"
+    assert "did not answer" in result.structured_content["message"]
