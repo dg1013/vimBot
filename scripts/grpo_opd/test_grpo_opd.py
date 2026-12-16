@@ -130,10 +130,18 @@ def test_no_model_ids_or_thinking_in_code():
         assert "enable_thinking" + "=True" not in text and "enable_thinking" + ": true" not in text, f
 
 
+def report_inputs(R):
+    """Whether the run outputs the report cannot be built without are here, beside the splits: the
+    served chain's validation rows and OPD's two starts. The GRPO arms may be absent: it waits for them."""
+    return R.R.exec_rows(R.SERVED) is not None and all(R.R.arm_rows(seed)[0] is not None for seed in R.SEEDS)
+
+
 @local_only
 def test_the_report_verdicts_wait_for_both_arms():
     pytest.importorskip("torch")
     R = load("grpo_opd_report_t", HERE / "report.py")
+    if not report_inputs(R):                # the splits without the runs: skipped, where it used to stop on an error
+        pytest.skip("the served chain's runs and OPD's are local-only")
     rep = R.build()
     both = all("grpo-s%d" % s in rep["arms"] for s in R.SEEDS)
     assert rep["n_untouched"] == 295 and rep["n"] == 545
